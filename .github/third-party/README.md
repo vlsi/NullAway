@@ -2,12 +2,9 @@
 
 The `compile-other-projects` job in [continuous-integration.yml](../workflows/continuous-integration.yml) builds
 caffeine, spring-framework, junit-framework, spring-boot, reactor-core, spring-batch, vavr, and calcite with the NullAway
-snapshot in three parallel shards. Each shard publishes NullAway once, then builds its projects in order.
+snapshot.
 Each project builds at the commit in the `sha` field of its matrix entry, with the patches in
 `.github/third-party/<project>/` applied in file name order, by running the command in the `build` field.
-
-Open the workflow run summary to see which projects passed or failed. Each project has a named step with its logs.
-A failed project fails its shard and the CI gate, and the remaining project steps still run.
 
 A patch lets a NullAway pull request pass while the fix it needs waits for review upstream. When a new or stricter check
 reports a false positive in one of these projects, fix the code upstream and add the same change here as a patch.
@@ -41,8 +38,8 @@ file.
 
 ## How a project picks up the snapshot
 
-Each shard publishes NullAway to the local Maven repository with `publishToMavenLocal`. Each project runs its `build`
-command in its own checkout. The command sees two things:
+The job first publishes NullAway to the local Maven repository with `publishToMavenLocal`, then runs the `build`
+command in the project checkout. The command sees two things:
 
 - `use-snapshot.gradle.kts`, copied into the checkout. Passed to Gradle with `--init-script`, it replaces the version of
   every `com.uber.nullaway` dependency with the newest one the project's repositories offer. The init script adds the
@@ -65,9 +62,8 @@ non-null parameters. Its main sources are checked with the `nullaway` profile in
 A project fits when it already runs NullAway in its build, preferably with `NullAway:JSpecifyMode=true`, and when its
 build passes with the snapshot at the commit you pin.
 
-1. Add an entry to a shard's `projects` list with `project`, `url`, `branch`, `sha`, and `build`, in that order.
-   Renovate matches the first four fields as consecutive lines. Balance shards using recent build times. To put more
-   than three projects in a shard, add another named build step to the workflow.
+1. Add a matrix entry with `project`, `url`, `branch`, `sha`, and `build`, in that order. The Renovate rule that moves
+   `sha` matches the first four fields as consecutive lines, so `build` goes last.
 2. For a Maven project, find the property that holds the NullAway version in its `pom.xml` and set it from
    `NULLAWAY_VERSION` in `build`. Pass `-nsu` too, so that Maven takes the snapshot this job published rather than a newer
    one from a snapshot repository the `pom.xml` declares.
