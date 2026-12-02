@@ -133,56 +133,59 @@ jobs:
       - name: Test with Error Prone snapshot
         run: ./gradlew testErrorProneLatestSnapshot
   compile-other-projects:
-    name: "Build third-party projects (${{ join(matrix.projects.*.project, ', ') }})"
+    name: "Build ${{ matrix.project }} with snapshot"
     strategy:
       fail-fast: false
-      # Balance shards by recent project build times. Run each shard's longest project first.
-      # Renovate matches project, url, branch, and sha on consecutive lines, so build follows sha.
+      # Each project builds at a pinned commit, so a change upstream cannot fail an unrelated
+      # NullAway PR. Renovate moves sha to the tip of branch; .github/third-party/README.md explains
+      # how to patch a project whose fix upstream has not merged yet.
+      # build runs in the project checkout, with use-snapshot.gradle.kts copied there and
+      # NULLAWAY_VERSION set to the snapshot that publishToMavenLocal installed. A Gradle build takes
+      # the snapshot through the init script; a Maven build passes NULLAWAY_VERSION to the property
+      # its pom.xml reads the NullAway version from. Renovate's regex expects project, url, branch,
+      # and sha in that order, so build goes after sha.
       matrix:
         include:
-          - projects:
-              - project: caffeine
-                url: https://github.com/ben-manes/caffeine.git
-                branch: master
-                sha: cc8505dbbacda9256c048c4c186e896f8fcb01f8
-                build: JAVA_VERSION=26 ./gradlew --init-script use-snapshot.gradle.kts compileAllJava
-              - project: vavr
-                url: https://github.com/vavr-io/vavr.git
-                branch: main
-                sha: 56325ea8379d86ec18303d1edae41f67c5ced860
-                build: JAVA_HOME="$JAVA_HOME_21_X64" ./mvnw -B -ntp -nsu -Pnullaway -Dnullaway.version="$NULLAWAY_VERSION" -Dspotless.skip=true compile
-          - projects:
-              - project: calcite
-                url: https://github.com/apache/calcite.git
-                branch: main
-                sha: 4973f548c8056488a36338a0f65a67c2ea63a226
-                build: JAVA_HOME="$JAVA_HOME_21_X64" ./gradlew --init-script use-snapshot.gradle.kts -PenableErrorprone classes jmhClasses
-              - project: reactor-core
-                url: https://github.com/reactor/reactor-core.git
-                branch: main
-                sha: 21c0a1c9dd79b742f09e57294271f13416d790a6
-                build: ./gradlew --init-script use-snapshot.gradle.kts compileAllJava
-              - project: spring-framework
-                url: https://github.com/spring-projects/spring-framework.git
-                branch: main
-                sha: fe4f1859749febef72762b4b86e1ffff5d2d989c
-                build: ./gradlew --init-script use-snapshot.gradle.kts compileAllJava
-          - projects:
-              - project: junit-framework
-                url: https://github.com/junit-team/junit-framework.git
-                branch: main
-                sha: 5f34d9b462689e61f5fa4a654e250da175dccb59
-                build: ./gradlew --init-script use-snapshot.gradle.kts compileAllJava
-              - project: spring-batch
-                url: https://github.com/spring-projects/spring-batch.git
-                branch: main
-                sha: 86b656768ab09cf5d2b1b07f650a987652cd3e1b
-                build: ./mvnw -B -ntp -nsu -Dnullaway.version="$NULLAWAY_VERSION" -Dspring-javaformat.skip=true test-compile
-              - project: spring-boot
-                url: https://github.com/spring-projects/spring-boot.git
-                branch: main
-                sha: bdad4a35b852f68eaf402ddc471beb19c448245f
-                build: ./gradlew --init-script use-snapshot.gradle.kts compileAllJava
+          - project: caffeine
+            url: https://github.com/ben-manes/caffeine.git
+            branch: master
+            sha: cc8505dbbacda9256c048c4c186e896f8fcb01f8
+            build: JAVA_VERSION=26 ./gradlew --init-script use-snapshot.gradle.kts compileAllJava
+          - project: spring-framework
+            url: https://github.com/spring-projects/spring-framework.git
+            branch: main
+            sha: fe4f1859749febef72762b4b86e1ffff5d2d989c
+            build: ./gradlew --init-script use-snapshot.gradle.kts compileAllJava
+          - project: junit-framework
+            url: https://github.com/junit-team/junit-framework.git
+            branch: main
+            sha: 5f34d9b462689e61f5fa4a654e250da175dccb59
+            build: ./gradlew --init-script use-snapshot.gradle.kts compileAllJava
+          - project: spring-boot
+            url: https://github.com/spring-projects/spring-boot.git
+            branch: main
+            sha: bdad4a35b852f68eaf402ddc471beb19c448245f
+            build: ./gradlew --init-script use-snapshot.gradle.kts compileAllJava
+          - project: reactor-core
+            url: https://github.com/reactor/reactor-core.git
+            branch: main
+            sha: 21c0a1c9dd79b742f09e57294271f13416d790a6
+            build: ./gradlew --init-script use-snapshot.gradle.kts compileAllJava
+          - project: spring-batch
+            url: https://github.com/spring-projects/spring-batch.git
+            branch: main
+            sha: 86b656768ab09cf5d2b1b07f650a987652cd3e1b
+            build: ./mvnw -B -ntp -nsu -Dnullaway.version="$NULLAWAY_VERSION" -Dspring-javaformat.skip=true test-compile
+          - project: vavr
+            url: https://github.com/vavr-io/vavr.git
+            branch: main
+            sha: 56325ea8379d86ec18303d1edae41f67c5ced860
+            build: JAVA_HOME="$JAVA_HOME_21_X64" ./mvnw -B -ntp -nsu -Pnullaway -Dnullaway.version="$NULLAWAY_VERSION" -Dspotless.skip=true compile
+          - project: calcite
+            url: https://github.com/apache/calcite.git
+            branch: main
+            sha: 4973f548c8056488a36338a0f65a67c2ea63a226
+            build: JAVA_HOME="$JAVA_HOME_21_X64" ./gradlew --init-script use-snapshot.gradle.kts -PenableErrorprone classes jmhClasses
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -204,35 +207,32 @@ jobs:
         with:
           cache-read-only: ${{ github.ref_name != github.event.repository.default_branch && !(github.repository == 'vlsi/NullAway' && github.event_name == 'push' && github.ref == 'refs/heads/codex/ci-shard-projects') }}
       - name: Publish to Maven Local
-        id: publish
         env:
           ORG_GRADLE_PROJECT_RELEASE_SIGNING_ENABLED: 'false'
-        run: ./gradlew --quiet publishToMavenLocal
-      # Continue after a failed project so the shard reports all project results.
-      - name: Build ${{ matrix.projects[0].project }}
-        if: ${{ !cancelled() && steps.publish.outcome == 'success' }}
+        run: ./gradlew publishToMavenLocal
+      - name: Check out ${{ matrix.project }} at the pinned commit
         env:
-          PROJECT: ${{ matrix.projects[0].project }}
-          URL: ${{ matrix.projects[0].url }}
-          SHA: ${{ matrix.projects[0].sha }}
-          BUILD: ${{ matrix.projects[0].build }}
-        run: bash .github/third-party/build-project.sh
-      - name: Build ${{ matrix.projects[1].project }}
-        if: ${{ !cancelled() && steps.publish.outcome == 'success' }}
+          PROJECT: ${{ matrix.project }}
+          URL: ${{ matrix.url }}
+          SHA: ${{ matrix.sha }}
+        run: |
+          git init "/tmp/$PROJECT"
+          git -C "/tmp/$PROJECT" fetch --depth 1 "$URL" "$SHA"
+          git -C "/tmp/$PROJECT" checkout --detach FETCH_HEAD
+      - name: Apply patches to ${{ matrix.project }}
         env:
-          PROJECT: ${{ matrix.projects[1].project }}
-          URL: ${{ matrix.projects[1].url }}
-          SHA: ${{ matrix.projects[1].sha }}
-          BUILD: ${{ matrix.projects[1].build }}
-        run: bash .github/third-party/build-project.sh
-      - name: Build ${{ matrix.projects[2].project || '(no third project)' }}
-        if: ${{ !cancelled() && steps.publish.outcome == 'success' && matrix.projects[2].project != null }}
+          PROJECT: ${{ matrix.project }}
+        run: .github/third-party/apply-patches.sh ".github/third-party/$PROJECT" "/tmp/$PROJECT"
+      - name: Run ${{ matrix.project }} build
         env:
-          PROJECT: ${{ matrix.projects[2].project }}
-          URL: ${{ matrix.projects[2].url }}
-          SHA: ${{ matrix.projects[2].sha }}
-          BUILD: ${{ matrix.projects[2].build }}
-        run: bash .github/third-party/build-project.sh
+          PROJECT: ${{ matrix.project }}
+          BUILD: ${{ matrix.build }}
+        run: |
+          cp .github/workflows/use-snapshot.gradle.kts "/tmp/$PROJECT"
+          NULLAWAY_VERSION="$(sed -n 's/^VERSION_NAME=//p' gradle.properties)"
+          export NULLAWAY_VERSION
+          cd "/tmp/$PROJECT"
+          eval "$BUILD"
   # The master-required-checks ruleset in .asf.yaml can require this one check instead of each job and matrix entry, so a
   # project added to the compile-other-projects matrix gates merges without a ruleset change.
   # always() runs the gate when a needed job fails or is cancelled; a skipped gate would pass.
