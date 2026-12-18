@@ -1,0 +1,21 @@
+name: CI scope
+description: >-
+  Decides which steps of continuous-integration.yml a pull request or a merge queue entry can
+  affect. Run it after actions/checkout. Every other event runs every step.
+outputs:
+  jvm:
+    description: "'false' when no Gradle build, Error Prone snapshot test, or third-party build reads a changed path."
+    value: ${{ steps.classify.outputs.jvm }}
+  third_party:
+    description: "'false' when no third-party build reads a changed path."
+    value: ${{ steps.classify.outputs.third_party }}
+runs:
+  using: composite
+  steps:
+    - name: Compare the change with its base
+      id: classify
+      shell: bash
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+      run: bash "$GITHUB_ACTION_PATH/ci-scope.sh"
