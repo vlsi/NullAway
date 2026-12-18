@@ -1066,3 +1066,4 @@ public class AccessPathsTests extends NullAwayTestsBase {
         .doTest();
   }
 }
+// ci-scope test: a test-only change
