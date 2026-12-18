@@ -117,3 +117,5 @@ disclosures (taken from the [JabRef policy](https://github.com/JabRef/jabref/blo
 
 <!-- second example -->
 > I used ChatGPT to help me understand an error message and suggest debugging steps. I implemented the fix myself after verifying it.
+
+<!-- ci-scope test: a docs-only change -->
