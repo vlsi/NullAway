@@ -27,12 +27,23 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Test the CI scope rules
+        run: .github/actions/ci-scope/test-ci-scope.sh
+        if: runner.os == 'Linux'
+      # On a pull request or a merge queue entry that only touches paths the next steps do not read,
+      # the job still runs, so the CI gate sees it succeed, but skips those steps. The paths are
+      # listed in .github/actions/ci-scope/ci-scope.sh.
+      - name: Decide which steps the change needs
+        id: scope
+        uses: ./.github/actions/ci-scope
       - name: 'Set up JDK 28 EA from jdk.java.net'
+        if: steps.scope.outputs.jvm != 'false'
         uses: oracle-actions/setup-java@fff43251af9936a0e6a4d5d0946e14f1680e9b6b # v1.5.0
         with:
           website: jdk.java.net
           release: 28
       - name: 'Set up JDKs'
+        if: steps.scope.outputs.jvm != 'false'
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: |
@@ -42,14 +53,19 @@ jobs:
           distribution: 'temurin'
           check-latest: 'true'
       - name: Setup Gradle
+        if: steps.scope.outputs.jvm != 'false'
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
       - name: List toolchains
+        if: steps.scope.outputs.jvm != 'false'
         run: ./gradlew javaToolchains
       - name: Check formatting
+        if: steps.scope.outputs.jvm != 'false'
         run: ./gradlew spotlessCheck
       - name: Check compilation
+        if: steps.scope.outputs.jvm != 'false'
         run: ./gradlew assemble compileTestJava
       - name: Build and test
+        if: steps.scope.outputs.jvm != 'false'
         # The preceding Spotless and compilation tasks are up to date, while build still guarantees
         # that every lifecycle and custom verification task runs.
         run: ./gradlew build
@@ -60,7 +76,7 @@ jobs:
           ORG_GRADLE_PROJECT_cribro.diffCoverageEnabled: ${{ matrix.os == 'ubuntu-latest' && 'true' || 'false' }}
       - name: Run shellcheck
         run: ./gradlew shellcheck
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && steps.scope.outputs.jvm != 'false'
       - name: Aggregate jacoco coverage
         id: jacoco_report
         run: ./gradlew codeCoverageReport
@@ -69,7 +85,7 @@ jobs:
           # execution data remains up-to-date and is included in the aggregate XML report.
           ORG_GRADLE_PROJECT_enableJacoco: 'true'
         continue-on-error: true
-        if: runner.os == 'Linux' && github.repository == 'uber/NullAway'
+        if: runner.os == 'Linux' && github.repository == 'uber/NullAway' && steps.scope.outputs.jvm != 'false'
       - name: Upload coverage reports to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
@@ -84,11 +100,13 @@ jobs:
           rm -rf codecov codecov.SHA256SUM codecov.SHA256SUM.sig
         if: steps.jacoco_report.outcome == 'success'
       - name: Test publishToMavenLocal flow
+        if: steps.scope.outputs.jvm != 'false'
         env:
           ORG_GRADLE_PROJECT_VERSION_NAME: '0.0.0.1-LOCAL'
           ORG_GRADLE_PROJECT_RELEASE_SIGNING_ENABLED: 'false'
         run: ./gradlew publishToMavenLocal
       - name: Check that Git tree is clean after build and test
+        if: steps.scope.outputs.jvm != 'false'
         run: ./.buildscript/check_git_clean.sh
   suppression-remover-regression-tests:
     name: "Suppression remover regression tests"
@@ -121,14 +139,23 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # On a pull request or a merge queue entry that only touches paths the next steps do not read,
+      # the job still runs, so the CI gate sees it succeed, but skips those steps. The paths are
+      # listed in .github/actions/ci-scope/ci-scope.sh.
+      - name: Decide which steps the change needs
+        id: scope
+        uses: ./.github/actions/ci-scope
       - name: 'Set up Default JDK'
+        if: steps.scope.outputs.jvm != 'false'
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: 25
           distribution: 'temurin'
       - name: Setup Gradle
+        if: steps.scope.outputs.jvm != 'false'
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
       - name: Test with Error Prone snapshot
+        if: steps.scope.outputs.jvm != 'false'
         env:
           ORG_GRADLE_PROJECT_errorProneSnapshotsUsername: ${{ github.actor }}
           ORG_GRADLE_PROJECT_errorProneSnapshotsPassword: ${{ github.token }}
@@ -195,7 +222,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # On a pull request or a merge queue entry that only touches paths the next steps do not read,
+      # the job still runs, so the CI gate sees it succeed, but skips those steps. The paths are
+      # listed in .github/actions/ci-scope/ci-scope.sh.
+      - name: Decide which steps the change needs
+        id: scope
+        uses: ./.github/actions/ci-scope
       - name: 'Set up JDKs'
+        if: steps.scope.outputs.third_party != 'false'
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: | # JDK 26 needed for Caffeine
@@ -204,12 +238,15 @@ jobs:
             25
           distribution: 'temurin'
       - name: Setup Gradle
+        if: steps.scope.outputs.third_party != 'false'
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
       - name: Publish to Maven Local
+        if: steps.scope.outputs.third_party != 'false'
         env:
           ORG_GRADLE_PROJECT_RELEASE_SIGNING_ENABLED: 'false'
         run: ./gradlew publishToMavenLocal
       - name: Check out ${{ matrix.project }} at the pinned commit
+        if: steps.scope.outputs.third_party != 'false'
         env:
           PROJECT: ${{ matrix.project }}
           URL: ${{ matrix.url }}
@@ -219,10 +256,12 @@ jobs:
           git -C "/tmp/$PROJECT" fetch --depth 1 "$URL" "$SHA"
           git -C "/tmp/$PROJECT" checkout --detach FETCH_HEAD
       - name: Apply patches to ${{ matrix.project }}
+        if: steps.scope.outputs.third_party != 'false'
         env:
           PROJECT: ${{ matrix.project }}
         run: .github/third-party/apply-patches.sh ".github/third-party/$PROJECT" "/tmp/$PROJECT"
       - name: Run ${{ matrix.project }} build
+        if: steps.scope.outputs.third_party != 'false'
         env:
           PROJECT: ${{ matrix.project }}
           BUILD: ${{ matrix.build }}
