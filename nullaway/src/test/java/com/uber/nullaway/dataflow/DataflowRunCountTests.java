@@ -25,7 +25,6 @@ import com.uber.nullaway.generics.JSpecifyJavacConfig;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import org.checkerframework.nullaway.dataflow.cfg.UnderlyingAST;
 import org.junit.Test;
 
 /**
@@ -276,23 +275,10 @@ public class DataflowRunCountTests extends NullAwayTestsBase {
    */
   private List<String> runsWhileCompiling(CompilationTestHelper helper, String source) {
     List<String> runs = Collections.synchronizedList(new ArrayList<>());
-    RunOnceForwardAnalysisImpl.runListener = ast -> runs.add(label(ast));
-    try {
-      helper.addSourceLines("Foo.java", source).doTest();
-    } finally {
-      RunOnceForwardAnalysisImpl.runListener = null;
-    }
+    DataFlowTestListeners.withListeners(
+        null,
+        ast -> runs.add(DataFlowTestListeners.label(ast)),
+        () -> helper.addSourceLines("Foo.java", source).doTest());
     return runs;
-  }
-
-  private static String label(UnderlyingAST ast) {
-    if (ast instanceof UnderlyingAST.CFGMethod method) {
-      return method.getMethod().getName().toString();
-    }
-    if (ast instanceof UnderlyingAST.CFGLambda lambda) {
-      var parameters = lambda.getLambdaTree().getParameters();
-      return parameters.isEmpty() ? "lambda" : "lambda " + parameters.get(0).getName();
-    }
-    return "initializer";
   }
 }

@@ -21,6 +21,7 @@ package com.uber.nullaway.dataflow;
 import static com.uber.nullaway.NullabilityUtil.castToNonNull;
 import static com.uber.nullaway.NullabilityUtil.findEnclosingMethodOrLambdaOrInitializer;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Verify;
 import com.google.common.cache.CacheBuilder;
@@ -42,6 +43,7 @@ import com.uber.nullaway.dataflow.cfg.NullAwayCFGBuilder;
 import com.uber.nullaway.generics.GenericsChecks;
 import com.uber.nullaway.handlers.Handler;
 import java.util.HashMap;
+import java.util.function.Consumer;
 import javax.annotation.processing.ProcessingEnvironment;
 import org.checkerframework.nullaway.dataflow.analysis.AbstractValue;
 import org.checkerframework.nullaway.dataflow.analysis.Analysis;
@@ -69,6 +71,12 @@ public final class DataFlow {
    * and also expose an API method to clear the caches.
    */
   private static final int MAX_CACHE_SIZE = 50;
+
+  /**
+   * Receives the code path just before {@link NullAwayCFGBuilder#build} constructs a CFG. Tests set
+   * it to count CFG builds; it is {@code null} otherwise.
+   */
+  @VisibleForTesting static volatile @Nullable Consumer<TreePath> cfgBuildListener;
 
   private final boolean assertsEnabled;
 
@@ -130,6 +138,10 @@ public final class DataFlow {
                     bodyPath = codePath;
                   }
 
+                  Consumer<TreePath> listener = cfgBuildListener;
+                  if (listener != null) {
+                    listener.accept(codePath);
+                  }
                   return NullAwayCFGBuilder.build(
                       bodyPath, ast, assertsEnabled, !assertsEnabled, env, handler, genericsChecks);
                 }
