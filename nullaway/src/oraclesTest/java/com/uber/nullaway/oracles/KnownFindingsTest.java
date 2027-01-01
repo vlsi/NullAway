@@ -1,3 +1,20 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *      https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 package com.uber.nullaway.oracles;
 
 import static com.google.common.truth.Truth.assertThat;
@@ -11,8 +28,8 @@ import org.junit.Test;
 
 /**
  * A finding is known when an entry of the known-findings file has its exact key, or, for a
- * divergence, the same key with {@code *} for the seed, or, for a growth finding, the key with
- * {@code *} for any word of the family; every other finding is new.
+ * divergence, the same key with {@code *} for the seed, or, for a growth finding, matching config,
+ * kind, and family (with {@code *} wildcards); every other finding is new.
  */
 public class KnownFindingsTest {
 
@@ -64,31 +81,54 @@ public class KnownFindingsTest {
   }
 
   @Test
-  public void aGrowthEntryMatchesOnlyItsFamily() {
-    KnownFindings known = of("growth\tback-edge\tnone\tassignment\t#2093");
-    assertThat(known.growth("back-edge none assignment")).hasValue(new Verdict("#2093", ""));
-    assertThat(known.growth("back-edge none argument")).isEmpty();
-  }
-
-  @Test
-  public void aWildcardWordOfAGrowthEntryMatchesEveryValueOfThatWord() {
-    KnownFindings known = of("growth\tback-edge\t*\t*\tpending\tone cause");
-    assertThat(known.growth("back-edge mixed lambda"))
-        .hasValue(new Verdict("pending", "one cause"));
-    assertThat(known.growth("subtype mixed lambda")).isEmpty();
-  }
-
-  @Test
-  public void theFirstGrowthEntryThatMatchesAFamilyWins() {
+  public void aGrowthEntryMatchesOnlyItsConfigKindAndFamily() {
     KnownFindings known =
-        of("growth\tback-edge\tnone\tassignment\t#1", "growth\tback-edge\t*\t*\t#2");
-    assertThat(known.growth("back-edge none assignment")).hasValue(new Verdict("#1", ""));
-    assertThat(known.growth("back-edge none argument")).hasValue(new Verdict("#2", ""));
+        of("growth\tjspecify-experimental\tbound-graph\tback-edge none assignment\t#2093");
+    assertThat(known.growth("jspecify-experimental", "bound-graph", "back-edge none assignment"))
+        .hasValue(new Verdict("#2093", ""));
+    // An experimental-only suppression must not mask a jspecify-nullmarked regression.
+    assertThat(known.growth("jspecify-nullmarked", "bound-graph", "back-edge none assignment"))
+        .isEmpty();
+    assertThat(known.growth("jspecify-experimental", "var-chain", "back-edge none assignment"))
+        .isEmpty();
+    assertThat(known.growth("jspecify-experimental", "bound-graph", "back-edge none argument"))
+        .isEmpty();
   }
 
   @Test
-  public void aGrowthEntryWithoutItsUseIsRejected() {
-    assertThrows(IllegalArgumentException.class, () -> of("growth\tback-edge\tnone\t#2093"));
+  public void growthWildcardsMatchConfigKindAndFamilyWords() {
+    KnownFindings known =
+        of(
+            "growth\t*\tbound-graph\tback-edge * *\tpending\tone cause",
+            "growth\tjspecify-experimental\tvar-chain\t*\t#2272");
+    assertThat(known.growth("jspecify-nullmarked", "bound-graph", "back-edge mixed lambda"))
+        .hasValue(new Verdict("pending", "one cause"));
+    assertThat(known.growth("jspecify-experimental", "bound-graph", "subtype mixed lambda"))
+        .isEmpty();
+    assertThat(known.growth("jspecify-experimental", "var-chain", "var-pick"))
+        .hasValue(new Verdict("#2272", ""));
+    assertThat(known.growth("jspecify-nullmarked", "var-chain", "var-pick")).isEmpty();
+  }
+
+  @Test
+  public void theFirstGrowthEntryThatMatchesWins() {
+    KnownFindings known =
+        of(
+            "growth\tjspecify-nullmarked\tbound-graph\tback-edge none assignment\t#1",
+            "growth\t*\tbound-graph\tback-edge * *\t#2");
+    assertThat(known.growth("jspecify-nullmarked", "bound-graph", "back-edge none assignment"))
+        .hasValue(new Verdict("#1", ""));
+    assertThat(known.growth("jspecify-nullmarked", "bound-graph", "back-edge none argument"))
+        .hasValue(new Verdict("#2", ""));
+  }
+
+  @Test
+  public void aGrowthEntryMissingConfigOrKindOrFamilyIsRejected() {
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> of("growth\tbound-graph\tback-edge none assignment\t#2093"));
+    assertThrows(
+        IllegalArgumentException.class, () -> of("growth\t\tbound-graph\tback-edge\t#2093"));
   }
 
   @Test

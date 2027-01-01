@@ -1,3 +1,18 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#      https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 # Findings of the NullAway oracles that a person has triaged; see
 # nullaway/src/oracles/java/com/uber/nullaway/oracles/KnownFindings.java for the format.
 # Fields are separated by tabs. A run copies every new finding into build/oracles/new-findings.tsv with
@@ -5,4 +20,11 @@
 # add the line here. Remove the lines of a finding once its fix has merged and a run no longer sees it.
 
 crash	java.lang.IllegalStateException at com.uber.nullaway.handlers.LibraryModelsHandler.onOverrideMethodInvocationParametersNullability	noise	TestLibraryModels gives NullableOverride.top both nullable and non-null fixed models for parameter 0 and relies on its PolyNull model to override them; PolyNull models apply only with JSpecifyMode and JSpecifyExperimental (ErrorProneCLIFlagsConfig.isPolyNullLibraryModelsEnabled), which only the jspecify-experimental configuration sets, so under the others the provider check reports the conflict
+crash	java.lang.StackOverflowError at com.uber.nullaway.dataflow.AccessPathNullnessPropagation.visitMethodInvocation	#2322	var-chain var-lambda overflows the stack in mutual recursion between dataflow and lambda generic inference
 divergence	package-null-marked	GenericMethodLambdaOrMethodRefArgTests.java#modeledBoundPreservedForSeparateInferenceInLambdaBody	left	[NullAway] passing @Nullable parameter '_' where @NonNull is required	noise	the seed's package com.uber.lib.unannotated is in UnannotatedSubPackages, which overrides a package-level @NullMarked but not a class-level one (CodeAnnotationInfo.fromAnnotatedPackage, NullMarkednessTests#configUnannotatedOverridesNullMarked)
+growth	jspecify-nullmarked	var-chain	var-pick	#2272	var chain pick(r_{k-1}, r_{k-1}) re-infers var initializers exponentially
+growth	jspecify-experimental	var-chain	var-pick	#2272	var chain pick(r_{k-1}, r_{k-1}) re-infers var initializers exponentially
+growth	jspecify-experimental	var-chain	var-polynull	#2272	PolyNull Optional.orElseGet var chain re-infers exponentially under JSpecifyExperimental
+growth	jspecify-experimental	var-chain	var-polynull-in-lambda	#2272	PolyNull Optional.orElseGet var chain inside an implicitly typed lambda re-infers exponentially under JSpecifyExperimental
+growth	jspecify-nullmarked	var-chain	var-lambda	#2322	var + lambda chain run(() -> pair(v_{k-1}, v_{k-1})) ends in either a StackOverflowError or exponential growth/timeout
+growth	jspecify-experimental	var-chain	var-lambda	#2322	var + lambda chain run(() -> pair(v_{k-1}, v_{k-1})) ends in either a StackOverflowError or exponential growth/timeout

@@ -1,7 +1,27 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *      https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 package com.uber.nullaway.oracles;
 
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -70,16 +90,45 @@ final class CrashSignature {
     Segment root = chain.get(chain.size() - 1);
     Matcher exception = EXCEPTION_CLASS.matcher(root.header());
     String exceptionClass = exception.find() ? exception.group(1) : "unknown exception";
-    String method =
+    List<String> nullAwayFrames =
         stack(chain, chain.size() - 1).stream()
-            .filter(
-                f ->
-                    f.startsWith("com.uber.nullaway.")
-                        && !f.startsWith("com.uber.nullaway.oracles."))
-            .findFirst()
+            .filter(f ->
+                f.startsWith("com.uber.nullaway.") && !f.startsWith("com.uber.nullaway.oracles."))
             .map(m -> ORDINAL.matcher(m).replaceAll("\\$_"))
-            .orElse(NO_NULLAWAY_FRAME);
+            .toList();
+    String method = selectFrame(exceptionClass, nullAwayFrames);
     return exceptionClass + " at " + method;
+  }
+
+  /**
+   * Selects the representative NullAway frame for a crash. For ordinary exceptions this is the
+   * first NullAway frame; for {@link StackOverflowError}, where the top frame depends on where the
+   * thread stack happened to hit its guard page, this picks the canonical most-repeated NullAway
+   * frame in the recursion cycle (breaking ties within 1 of the maximum count lexicographically).
+   */
+  private static String selectFrame(String exceptionClass, List<String> nullAwayFrames) {
+    if (nullAwayFrames.isEmpty()) {
+      return NO_NULLAWAY_FRAME;
+    }
+    if (exceptionClass.equals(StackOverflowError.class.getName())) {
+      Map<String, Integer> counts = new LinkedHashMap<>();
+      int maxCount = 0;
+      for (String frame : nullAwayFrames) {
+        int count = counts.merge(frame, 1, Integer::sum);
+        if (count > maxCount) {
+          maxCount = count;
+        }
+      }
+      if (maxCount >= 2) {
+        int threshold = Math.max(2, maxCount - 1);
+        return counts.entrySet().stream()
+            .filter(e -> e.getValue() >= threshold)
+            .map(Map.Entry::getKey)
+            .min(Comparator.naturalOrder())
+            .orElse(nullAwayFrames.get(0));
+      }
+    }
+    return nullAwayFrames.get(0);
   }
 
   /**

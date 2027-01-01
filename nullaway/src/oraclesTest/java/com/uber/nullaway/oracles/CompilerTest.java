@@ -1,3 +1,20 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *      https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 package com.uber.nullaway.oracles;
 
 import static com.google.common.truth.Truth.assertThat;
@@ -32,6 +49,21 @@ public class CompilerTest {
     @Override
     public Description matchMethod(MethodTree tree, VisitorState state) {
       throw new IllegalStateException("thrown by ThrowingChecker");
+    }
+  }
+
+  /** Overflows the stack on every method it visits, standing in for unbounded recursion. */
+  @BugPattern(summary = "Overflows on every method", severity = BugPattern.SeverityLevel.WARNING)
+  public static class StackOverflowChecker extends BugChecker
+      implements BugChecker.MethodTreeMatcher {
+    @Override
+    public Description matchMethod(MethodTree tree, VisitorState state) {
+      return recurse(tree, state, 0);
+    }
+
+    @SuppressWarnings("InfiniteRecursion")
+    private Description recurse(MethodTree tree, VisitorState state, int depth) {
+      return recurse(tree, state, depth + 1);
     }
   }
 
@@ -122,5 +154,40 @@ public class CompilerTest {
             "package com.uber;\nimport javax.annotation.Nullable;\nclass D {\n" + methods + "}\n");
     Compiler.Outcome outcome = new Compiler().runNullAway(List.of(source), LEGACY, null);
     assertWithMessage("detail: %s", outcome.detail()).that(outcome.warnings()).hasSize(150);
+  }
+
+  @Test
+  public void compileWithoutNullAwayInMemoryAcceptsValidAndRejectsInvalidSources() {
+    Compiler compiler = new Compiler();
+    assertThat(compiler.compileWithoutNullAwayInMemory(List.of(dereference("")))).isTrue();
+    Source invalid =
+        new Source("com/uber/Bad.java", "package com.uber; class Bad { int x = \"s\"; }");
+    assertThat(compiler.compileWithoutNullAwayInMemory(List.of(invalid))).isFalse();
+  }
+
+  @Test
+  public void aCheckerStackOverflowIsACrashWithCleanSignature() {
+    Compiler.Outcome outcome =
+        new Compiler(StackOverflowChecker.class)
+            .runNullAway(List.of(dereference("")), List.of(), null);
+    assertWithMessage("detail: %s", outcome.detail())
+        .that(outcome.status())
+        .isEqualTo(Compiler.Status.CRASH);
+    assertThat(outcome.detail()).contains("java.lang.StackOverflowError");
+    assertThat(CrashSignature.of(outcome.detail())).startsWith("java.lang.StackOverflowError at ");
+  }
+
+  @Test
+  public void stripJavacCrashBannerRemovesLeadingCompilerBanner() {
+    String raw =
+        """
+        An exception has occurred in the compiler (21.0.13.1). Please file a bug.
+        java.lang.StackOverflowError
+        \tat com.uber.nullaway.NullAway.matchMethod(NullAway.java:100)
+        """;
+    String stripped = Compiler.stripJavacCrashBanner(raw);
+    assertThat(stripped).startsWith("java.lang.StackOverflowError\n");
+    assertThat(CrashSignature.of(stripped))
+        .isEqualTo("java.lang.StackOverflowError at com.uber.nullaway.NullAway.matchMethod");
   }
 }

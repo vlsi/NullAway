@@ -1,3 +1,20 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *      https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 package com.uber.nullaway.oracles;
 
 import static com.google.common.truth.Truth.assertThat;
@@ -8,6 +25,7 @@ import com.uber.nullaway.hang.BlockingChecker;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import org.junit.After;
@@ -19,9 +37,10 @@ import org.junit.rules.TemporaryFolder;
 /**
  * A crash signature the known findings do not list fails the run, appears under the new crashes of
  * the summary, and is written to {@code new-findings.tsv} as a line that parses once its verdict is
- * filled in; a listed signature does none of these. A NullAway run that outlives the timeout is
- * reported as a new crash and stops the run. A growth finding is reported, written, and fails the
- * run in the same way.
+ * filled in; a listed signature does none of these. A seed NullAway run that outlives the timeout
+ * is reported as a new crash and stops the run. A growth finding is reported with its config, kind,
+ * family, and plain-{@code javac} baseline, and fails the run when unlisted, invalid, or
+ * incomplete.
  */
 public class OracleRunnerReportTest {
 
@@ -76,6 +95,30 @@ public class OracleRunnerReportTest {
           throw new IllegalStateException("thrown by the relation");
         }
       };
+
+  private static GrowthFamily singleSizeFamily(String kind, String name, Source source) {
+    return new GrowthFamily() {
+      @Override
+      public String kind() {
+        return kind;
+      }
+
+      @Override
+      public String name() {
+        return name;
+      }
+
+      @Override
+      public ImmutableList<Integer> sizes() {
+        return ImmutableList.of(1);
+      }
+
+      @Override
+      public Source source(int size) {
+        return source;
+      }
+    };
+  }
 
   @Test
   public void anUnlistedCrashSignatureIsNewInTheSummaryAndFailsTheRun() throws Exception {
@@ -169,47 +212,151 @@ public class OracleRunnerReportTest {
   }
 
   @Test
-  public void anUnlistedGrowthFindingIsNewInTheSummaryAndFailsTheRun() throws Exception {
+  public void anUnlistedGrowthFindingIsNewInTheSummaryWithJavacBaselineAndFailsTheRun()
+      throws Exception {
     OracleRunner runner = afterSlowGrowth(KnownFindings.parse(List.of()));
     String summary = runner.writeReport(temporaryFolder.getRoot().toPath(), 0, 0, Duration.ZERO);
     assertThat(runner.failed()).isTrue();
     assertThat(summary)
         .containsMatch(
-            "### New growth findings\n\n- `back-edge none assignment` under `jspecify-experimental`:"
-                + " depth 3 took ");
+            "### New growth findings\n\n- `bound-graph: back-edge none assignment` under"
+                + " `jspecify-experimental`: size 3 took .*plain javac:");
   }
 
   @Test
-  public void anUnlistedGrowthFindingIsWrittenAsALineForTheKnownFindings() throws Exception {
+  public void anUnlistedGrowthFindingIsWrittenAsAConfigScopedLineForKnownFindings()
+      throws Exception {
     Path out = temporaryFolder.getRoot().toPath();
     afterSlowGrowth(KnownFindings.parse(List.of())).writeReport(out, 0, 0, Duration.ZERO);
     String line = Files.readString(out.resolve("new-findings.tsv"));
-    assertThat(line).isEqualTo("growth\tback-edge\tnone\tassignment\tTODO\n");
+    assertThat(line)
+        .isEqualTo("growth\tjspecify-experimental\tbound-graph\tback-edge none assignment\tTODO\n");
     assertThat(
-            KnownFindings.parse(List.of(line.strip().replace("TODO", "#1"))).growth(FAMILY.name()))
+            KnownFindings.parse(List.of(line.strip().replace("TODO", "#1")))
+                .growth("jspecify-experimental", FAMILY.kind(), FAMILY.name()))
         .isPresent();
   }
 
   @Test
-  public void aFamilySlowUnderTwoConfigurationsIsReportedUnderEachAndTakesOneLine()
+  public void aFamilySlowUnderTwoConfigurationsWritesOneLinePerConfigAndSuppressesOnlyListedConfig()
       throws Exception {
     Path out = temporaryFolder.getRoot().toPath();
-    OracleRunner runner = afterSlowGrowth(KnownFindings.parse(List.of()));
+    OracleRunner runner =
+        afterSlowGrowth(
+            KnownFindings.parse(
+                List.of("growth\tjspecify-experimental\tbound-graph\tback-edge * *\t#1")));
     runner.checkGrowth(FAMILY, "jspecify-nullmarked");
     String summary = runner.writeReport(out, 0, 0, Duration.ZERO);
-    assertThat(summary).contains("`back-edge none assignment` under `jspecify-nullmarked`");
-    assertThat(summary).contains("`back-edge none assignment` under `jspecify-experimental`");
+    // Experimental is suppressed, but jspecify-nullmarked must still be reported and fail the run.
+    assertThat(runner.failed()).isTrue();
+    assertThat(summary)
+        .contains("`bound-graph: back-edge none assignment` under `jspecify-nullmarked`");
     assertThat(Files.readString(out.resolve("new-findings.tsv")))
-        .isEqualTo("growth\tback-edge\tnone\tassignment\tTODO\n");
+        .isEqualTo("growth\tjspecify-nullmarked\tbound-graph\tback-edge none assignment\tTODO\n");
   }
 
   @Test
   public void aListedGrowthFindingIsKnownAndDoesNotFailTheRun() throws Exception {
     OracleRunner runner =
-        afterSlowGrowth(KnownFindings.parse(List.of("growth\tback-edge\t*\t*\t#1")));
+        afterSlowGrowth(
+            KnownFindings.parse(
+                List.of("growth\tjspecify-experimental\tbound-graph\tback-edge * *\t#1")));
     String summary = runner.writeReport(temporaryFolder.getRoot().toPath(), 0, 0, Duration.ZERO);
     assertThat(runner.failed()).isFalse();
     assertThat(summary).contains("### New growth findings\n\nNone.");
+  }
+
+  @Test
+  public void anInvalidGeneratedGrowthProgramFailsTheRunAndIsReported() throws Exception {
+    GrowthFamily broken =
+        singleSizeFamily(
+            "broken", "bad-syntax", new Source("com/uber/Bad.java", "package com.uber; class {"));
+    OracleRunner runner = new OracleRunner(KnownFindings.parse(List.of()), new Compiler());
+    runner.checkGrowth(broken, "jspecify-nullmarked");
+    String summary = runner.writeReport(temporaryFolder.getRoot().toPath(), 0, 0, Duration.ZERO);
+    assertThat(runner.failed()).isTrue();
+    assertThat(summary).contains("### Invalid growth programs");
+    assertThat(summary).contains("broken bad-syntax at size 1");
+  }
+
+  @Test
+  public void anIncompleteGrowthRunDueToTimeBudgetFailsTheRun() throws Exception {
+    GrowthFamily fast =
+        singleSizeFamily(
+            "test-budget",
+            "fast",
+            new Source("com/uber/Ok.java", "package com.uber; interface Ok {}"));
+    OracleRunner runner = new OracleRunner(KnownFindings.parse(List.of()), new Compiler());
+    // Already-expired deadline leaves the selected family unchecked.
+    runner.checkGrowth(
+        List.of(fast), List.of("jspecify-nullmarked"), Instant.now().minusSeconds(1));
+    String summary = runner.writeReport(temporaryFolder.getRoot().toPath(), 0, 0, Duration.ZERO);
+    assertThat(runner.growthIncomplete()).isTrue();
+    assertThat(runner.failed()).isTrue();
+    assertThat(summary).contains("Growth checking was incomplete: 0 of 1 selected families");
+  }
+
+  @Test
+  public void aGrowthTimeoutRecordsFindingWithBaselineAndStillChecksRemainingFamilies()
+      throws Exception {
+    GrowthFamily first =
+        singleSizeFamily(
+            "test-timeout",
+            "hangs",
+            new Source("com/uber/A.java", "package com.uber; class A { void f() {} }"));
+    GrowthFamily second =
+        singleSizeFamily(
+            "test-timeout",
+            "no-methods",
+            new Source("com/uber/B.java", "package com.uber; interface B {}"));
+    OracleRunner runner =
+        new OracleRunner(
+            KnownFindings.parse(List.of()),
+            new Compiler(BlockingChecker.class),
+            Duration.ofSeconds(1));
+    runner.checkGrowth(
+        List.of(first, second), List.of("jspecify-nullmarked"), Instant.now().plusSeconds(30));
+    Path out = temporaryFolder.getRoot().toPath();
+    String summary = runner.writeReport(out, 0, 0, Duration.ZERO);
+    assertThat(runner.failed()).isTrue();
+    assertThat(summary).contains("2 of 2 growth families");
+    assertThat(summary)
+        .containsMatch(
+            "`test-timeout: hangs` under `jspecify-nullmarked`: size 1 timed out .*plain javac:");
+  }
+
+  @Test
+  public void knownGrowthTimeoutsDoNotCountTowardTheTimeoutCap() throws Exception {
+    Source hangs = new Source("com/uber/A.java", "package com.uber; class A { void f() {} }");
+    List<GrowthFamily> families =
+        List.of(
+            singleSizeFamily("test-known-timeout", "h1", hangs),
+            singleSizeFamily("test-known-timeout", "h2", hangs),
+            singleSizeFamily("test-known-timeout", "h3", hangs),
+            singleSizeFamily("test-known-timeout", "h4", hangs));
+    KnownFindings known =
+        KnownFindings.parse(List.of("growth\tjspecify-nullmarked\ttest-known-timeout\t*\t#9999"));
+    OracleRunner runner =
+        new OracleRunner(known, new Compiler(BlockingChecker.class), Duration.ofMillis(500));
+    runner.checkGrowth(families, List.of("jspecify-nullmarked"), Instant.now().plusSeconds(30));
+    String summary = runner.writeReport(temporaryFolder.getRoot().toPath(), 0, 0, Duration.ZERO);
+    assertThat(runner.failed()).isFalse();
+    assertThat(summary).contains("4 of 4 growth families");
+  }
+
+  @Test
+  public void growthOnlyRunOmitsDivergenceEntriesFromUnseenKnownFindings() throws Exception {
+    KnownFindings known =
+        KnownFindings.parse(
+            List.of(
+                "divergence\tcast\tA.java#f\tleft\t[NullAway] msg\tnoise\tonly divergence",
+                "growth\tjspecify-experimental\tbound-graph\tback-edge * *\t#1"));
+    OracleRunner runner = afterSlowGrowth(known);
+    Path out = temporaryFolder.getRoot().toPath();
+    runner.writeReport(out, 0, 0, Duration.ZERO);
+    String report = Files.readString(out.resolve("report.md"));
+    assertThat(report).contains("## Known findings not seen in this run\n\nNone.");
+    assertThat(report).doesNotContain("divergence cast");
   }
 
   @Test

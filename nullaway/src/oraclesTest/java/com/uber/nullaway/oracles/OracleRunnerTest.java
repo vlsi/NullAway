@@ -1,3 +1,20 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *      https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 package com.uber.nullaway.oracles;
 
 import static com.google.common.truth.Truth.assertThat;
@@ -83,18 +100,26 @@ public class OracleRunnerTest {
   }
 
   @Test
-  public void theBoundGraphsSourceSelectsTheFamiliesTheFilterMatches() {
+  public void theGrowthSourceSelectsAllGrowthFamiliesAndBoundGraphsSelectsItsSubset() {
+    assertThat(OracleRunner.families(List.of("growth"), ""))
+        .containsExactlyElementsIn(GrowthFamily.all())
+        .inOrder();
+    assertThat(OracleRunner.families(List.of("growth"), "var-chain"))
+        .containsExactlyElementsIn(VarChainGrowthGenerator.families())
+        .inOrder();
     assertThat(OracleRunner.families(List.of("tests", "bound-graphs"), "back-edge none ass"))
         .containsExactly(
             new BoundGraphGenerator.Family(
                 BoundGraphGenerator.Shape.BACK_EDGE,
                 BoundGraphGenerator.Nullness.NONE,
                 BoundGraphGenerator.Use.ASSIGNMENT));
+    assertThat(OracleRunner.families(List.of("bound-graphs"), "var-chain")).isEmpty();
     assertThat(OracleRunner.families(List.of("tests"), "back-edge none ass")).isEmpty();
   }
 
   @Test
-  public void theBoundGraphsSourceAddsNoSeed() throws IOException {
+  public void growthAndBoundGraphsSourcesAddNoSeed() throws IOException {
+    assertThat(OracleRunner.inputs(List.of("growth"), List.of("1"))).isEmpty();
     assertThat(OracleRunner.inputs(List.of("bound-graphs"), List.of("1"))).isEmpty();
   }
 

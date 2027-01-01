@@ -1,3 +1,20 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *      https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 package com.uber.nullaway.oracles;
 
 import com.google.common.collect.ImmutableList;
@@ -22,18 +39,22 @@ import java.util.regex.Pattern;
  * <pre>
  * crash       SIGNATURE                          VERDICT  [NOTE]
  * divergence  RELATION  SEED  SIDE  TEMPLATE     VERDICT  [NOTE]
- * growth      SHAPE  NULLNESS  USE               VERDICT  [NOTE]
+ * growth      CONFIG    KIND  FAMILY             VERDICT  [NOTE]
  * </pre>
  *
  * <p>{@code SIGNATURE} is a {@link CrashSignature}. A divergence group is keyed by the relation
  * name, the seed name or {@code *} for every seed, the side that reported the warning ({@code left}
  * for the seed, {@code right} for the rewrite), and the warning's message template: the message
  * with the parts a rewrite may change masked, as {@code new-findings.tsv} prints it. A growth
- * finding is keyed by the three words of a {@link BoundGraphGenerator.Family#name()}, any of which
- * may be {@code *} to match every value, and the first entry that matches wins. {@code VERDICT} is
- * an issue number such as {@code #1993}, {@code pending} for a defect not filed yet, or {@code
- * noise} for a finding the harness or a test fixture causes rather than NullAway. {@code NOTE} is
- * free text, and {@code pending} and {@code noise} require one.
+ * finding is keyed by the configuration name (such as {@code jspecify-nullmarked} or {@code
+ * jspecify-experimental}, or {@code *} for every configuration), the {@link GrowthFamily#kind()}
+ * (or {@code *}), and the {@link GrowthFamily#name()} (or {@code *}, or space-separated words where
+ * any word may be {@code *}), and the first entry that matches wins. Scoping growth entries by
+ * configuration prevents an experimental-only suppression from masking a {@code
+ * jspecify-nullmarked} regression. {@code VERDICT} is an issue number such as {@code #1993}, {@code
+ * pending} for a defect not filed yet, or {@code noise} for a finding the harness or a test fixture
+ * causes rather than NullAway. {@code NOTE} is free text, and {@code pending} and {@code noise}
+ * require one.
  */
 final class KnownFindings {
 
@@ -80,8 +101,8 @@ final class KnownFindings {
    * Parses the lines of a file in the format the class comment describes.
    *
    * @throws IllegalArgumentException if a line has the wrong number of fields, an unknown kind or
-   *     side, an unknown verdict, a {@code pending} or {@code noise} verdict with no note, or the
-   *     key of an earlier line
+   *     side, an empty key field, an unknown verdict, a {@code pending} or {@code noise} verdict
+   *     with no note, or the key of an earlier line
    */
   static KnownFindings parse(List<String> lines) {
     ImmutableList.Builder<Entry> entries = ImmutableList.builder();
@@ -110,6 +131,13 @@ final class KnownFindings {
                 + (keyFields + 2)
                 + " fields, found "
                 + fields.size());
+      }
+      if (fields.get(0).equals("growth")) {
+        for (int f = 1; f < keyFields; f++) {
+          if (fields.get(f).isBlank()) {
+            throw invalid(number, "growth key field " + f + " must not be blank");
+          }
+        }
       }
       if (keyFields == 5 && !fields.get(3).equals("left") && !fields.get(3).equals("right")) {
         throw invalid(number, "side must be left or right, found '" + fields.get(3) + "'");
@@ -157,16 +185,21 @@ final class KnownFindings {
   }
 
   /**
-   * Returns the verdict for a family whose time grew too fast, or empty if it is new.
+   * Returns the verdict for a growth finding, or empty if it is new. The first matching {@code
+   * growth} entry wins.
    *
-   * @param family the words of a {@link BoundGraphGenerator.Family#name()}: shape, nullness, and
-   *     use
+   * @param config the configuration name, a key of {@link OracleRunner#CONFIGS}
+   * @param kind the {@link GrowthFamily#kind()}
+   * @param family the {@link GrowthFamily#name()}
    */
-  Optional<Verdict> growth(String family) {
-    List<String> words = List.of(family.split(" "));
+  Optional<Verdict> growth(String config, String kind, String family) {
+    List<String> familyWords = List.of(family.split(" "));
     for (Entry entry : entries) {
-      List<String> fields = List.of(entry.key().split("\t"));
-      if (fields.get(0).equals("growth") && matches(fields.subList(1, fields.size()), words)) {
+      List<String> fields = List.of(entry.key().split("\t", -1));
+      if (fields.get(0).equals("growth")
+          && matchesToken(fields.get(1), config)
+          && matchesToken(fields.get(2), kind)
+          && matchesFamily(fields.get(3), familyWords)) {
         matched.add(entry);
         return Optional.of(entry.verdict());
       }
@@ -174,8 +207,20 @@ final class KnownFindings {
     return Optional.empty();
   }
 
-  /** Returns whether each of {@code patterns} is {@code *} or the word at its position. */
-  private static boolean matches(List<String> patterns, List<String> words) {
+  private static boolean matchesToken(String pattern, String value) {
+    return pattern.equals("*") || pattern.equals(value);
+  }
+
+  /**
+   * Returns whether {@code pattern} matches {@code words}: {@code *} matches any family name, and
+   * otherwise each space-separated token of {@code pattern} must be {@code *} or equal the word at
+   * its position.
+   */
+  private static boolean matchesFamily(String pattern, List<String> words) {
+    if (pattern.equals("*")) {
+      return true;
+    }
+    List<String> patterns = List.of(pattern.split(" "));
     if (patterns.size() != words.size()) {
       return false;
     }

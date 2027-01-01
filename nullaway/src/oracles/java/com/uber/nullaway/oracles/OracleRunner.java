@@ -1,3 +1,20 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *      https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 package com.uber.nullaway.oracles;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -15,6 +32,11 @@ import com.uber.nullaway.oracles.AnnotationMutator.Variant;
 import com.uber.nullaway.oracles.Compiler.Outcome;
 import com.uber.nullaway.oracles.Compiler.Status;
 import com.uber.nullaway.oracles.Compiler.Warning;
+import com.uber.nullaway.oracles.GrowthOracle.BaselineOutcome;
+import com.uber.nullaway.oracles.GrowthOracle.JavacSkip;
+import com.uber.nullaway.oracles.GrowthOracle.Measured;
+import com.uber.nullaway.oracles.GrowthOracle.Metrics;
+import com.uber.nullaway.oracles.GrowthOracle.StepOutcome;
 import com.uber.nullaway.oracles.KnownFindings.Verdict;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -56,26 +78,30 @@ import org.jspecify.annotations.Nullable;
  *       rewrite of it, and one unit compiled with the rest of its seed as source against the same
  *       unit compiled with the rest as class files. Warnings compare by unit, line, and message,
  *       with the parts of the message a rewrite may change masked out.
- *   <li><b>Growth.</b> The time of one NullAway run must grow slowly with the size of its input.
- *       Inputs are the families of {@link BoundGraphGenerator}, each compiled at increasing depths
+ *   <li><b>Growth.</b> The cost (thread CPU time and thread-allocated bytes, with wall-clock time
+ *       as fallback and timeout backstop) of one NullAway run must grow slowly with the size of its
+ *       input. Inputs are the {@link GrowthFamily} generators, each compiled at increasing sizes
  *       under each of {@link #GROWTH_CONFIGS} that the run selects, by {@link GrowthOracle}, which
- *       stops a family at the first slow run.
+ *       stops a family at the first slow run and checks plain {@code javac} on candidate findings.
  * </ul>
  *
  * <p>A crash is deduplicated by its {@link CrashSignature}, and the reproduction kept is the
  * smallest seen. A divergence is grouped by relation, seed, side, and message template, the key
- * {@link KnownFindings} matches. Each crash signature and divergence group is new unless {@value
- * #KNOWN} lists it. The run writes {@code report.md}, a shorter {@code summary.md}, the new
- * findings as {@code new-findings.tsv} lines to triage into {@value #KNOWN}, and one directory per
- * finding with the sources that reproduce it under {@value #OUT}, and exits with status 1 if it saw
- * a new crash signature or a new growth finding. A growth finding is keyed by its family. A new
- * divergence never fails the run, since telling a NullAway defect from an artifact of the rewrite
- * takes a person.
+ * {@link KnownFindings} matches. Each crash signature, growth finding, and divergence group is new
+ * unless {@value #KNOWN} lists it. The run writes {@code report.md}, a shorter {@code summary.md},
+ * the new findings as {@code new-findings.tsv} lines to triage into {@value #KNOWN}, and one
+ * directory per finding with the sources that reproduce it under {@value #OUT}, and exits with
+ * status 1 if it saw a new crash signature, a new growth finding, an invalid generated growth
+ * program, an incomplete growth run, or an unrecovered timeout. A growth finding is keyed by its
+ * configuration, kind, and family name. A new divergence never fails the run, since telling a
+ * NullAway defect from an artifact of the rewrite takes a person.
  *
- * <p>A NullAway run that takes longer than {@link #RUN_TIMEOUT} is recorded as a crash whose stack
- * trace is that of the compiling thread, and ends the run: the report is written, and the run exits
- * with status 1 whether or not the signature is known. The compiling thread cannot be stopped and
- * still holds the compiler, so no other seed is checked after it.
+ * <p>A seed NullAway run that takes longer than {@link #RUN_TIMEOUT} is recorded as a crash whose
+ * stack trace is that of the compiling thread, and ends the run: the report is written, and the run
+ * exits with status 1 whether or not the signature is known. A growth run uses a shorter timeout
+ * ({@link #GROWTH_RUN_TIMEOUT}), records a timed-out growth finding (plus a quick plain-{@code
+ * javac} baseline check), and spins up a fresh worker thread and compiler so remaining families can
+ * still run; only unlisted timeouts count toward the {@link #MAX_GROWTH_TIMEOUTS} cap.
  *
  * <p>The working directory is the {@code nullaway} module. Arguments, all optional: {@code
  * --configs <comma-separated names from CONFIGS>} (default all), {@code --relations
@@ -83,16 +109,16 @@ import org.jspecify.annotations.Nullable;
  * per seed and configuration>} (default 3), {@code --mutators <comma-separated names: annotation,
  * type>} (default {@code annotation}), {@code --seeds <comma-separated sources>} (default {@code
  * tests}), {@code --generator-seeds <comma-separated longs>} (default 1), {@code --limit <seeds>},
- * {@code --filter <substring of the seed name>}, {@code --max-minutes <wall-clock budget>} (default
- * 60), and {@code --random-seed <long>} (default 1), which picks the mutants.
+ * {@code --filter <substring of the seed or family name>}, {@code --max-minutes <wall-clock
+ * budget>} (default 60), and {@code --random-seed <long>} (default 1), which picks the mutants.
  *
  * <p>A seed source is {@code tests}, the {@code addSourceLines} chains of the NullAway tests;
  * {@code generated}, the programs of {@link CombinationGenerator#generate(long)}, one covering
  * array per generator seed, each program run only under its own configuration; {@code
  * samples:<dir>}, a directory laid out as the JSpecify samples are; {@code files:<dir>}, every Java
  * file under a directory as one seed, such as the javac tests; {@code files-marked:<dir>}, the same
- * with a null-marked variant of each file; or {@code bound-graphs}, the families the growth oracle
- * checks after every other seed, whose names {@code --filter} matches as well.
+ * with a null-marked variant of each file; {@code growth}, every {@link GrowthFamily}; or {@code
+ * bound-graphs}, the {@link BoundGraphGenerator} subset of growth families.
  */
 public final class OracleRunner {
 
@@ -125,7 +151,10 @@ public final class OracleRunner {
   static final ImmutableList<String> GROWTH_CONFIGS =
       ImmutableList.of("jspecify-nullmarked", "jspecify-experimental");
 
-  /** The seed source that selects the families of the growth oracle. */
+  /** The seed source that selects all families of the growth oracle. */
+  private static final String GROWTH = "growth";
+
+  /** The seed source alias that selects only {@link BoundGraphGenerator} families. */
   private static final String BOUND_GRAPHS = "bound-graphs";
 
   /** The test sources seeds come from, relative to the working directory. */
@@ -140,11 +169,41 @@ public final class OracleRunner {
   private static final String KNOWN = "src/oracles/known-findings.tsv";
 
   /**
-   * The longest one NullAway run may take. It is well under the time the workflow leaves between
-   * the run's {@code --max-minutes} budget and the job timeout, so a run that hangs as the last one
-   * still leaves time to write the report.
+   * The longest one seed NullAway run may take. It is well under the time the workflow leaves
+   * between the run's {@code --max-minutes} budget and the job timeout, so a run that hangs as the
+   * last one still leaves time to write the report.
    */
   static final Duration RUN_TIMEOUT = Duration.ofMinutes(5);
+
+  /** The longest one growth-oracle compilation may take before it is recorded as timed out. */
+  static final Duration GROWTH_RUN_TIMEOUT = Duration.ofSeconds(30);
+
+  /** Maximum time for a plain-{@code javac} baseline check on a candidate or timed-out finding. */
+  static final Duration JAVAC_BASELINE_TIMEOUT = Duration.ofSeconds(5);
+
+  /** Maximum number of unlisted growth timeouts before skipping remaining growth families. */
+  private static final int MAX_GROWTH_TIMEOUTS = 3;
+
+  /** Number of warmup compilations run before measuring the first growth family. */
+  private static final int GROWTH_WARMUP_RUNS = 3;
+
+  /** Small source compiled during warmup so cold JIT does not skew the first measured sizes. */
+  private static final Source WARMUP_SOURCE =
+      new Source(
+          "com/uber/gen/Warmup.java",
+          """
+          package com.uber.gen;
+          import org.jspecify.annotations.NullMarked;
+          import org.jspecify.annotations.Nullable;
+          @NullMarked
+          class Warmup {
+            static <T extends @Nullable Object> T id(T x) { return x; }
+            int use(@Nullable String s) {
+              var v = id(s);
+              return v == null ? 0 : v.length();
+            }
+          }
+          """);
 
   /** The most mutations one variant carries. */
   private static final int MAX_MUTATIONS = 3;
@@ -198,17 +257,38 @@ public final class OracleRunner {
   /** The counter suffix for a relation that threw while rewriting a seed. */
   private static final String REWRITE_FAILED = "rewrite failed";
 
-  private final Compiler compiler;
+  private Compiler compiler;
   private final KnownFindings known;
   private final Map<String, Crash> crashes = new TreeMap<>();
   private final List<Divergence> divergences = new ArrayList<>();
   private final Map<String, GrowthOracle.Finding> growth = new TreeMap<>();
+
+  /** Generated growth programs that javac rejected; any entry fails the run. */
+  private final List<String> growthInvalid = new ArrayList<>();
+
+  /** Candidate growth findings skipped because plain {@code javac} accounted for the blowup. */
+  private final List<JavacSkip> javacSkips = new ArrayList<>();
+
+  /** Origins where a plain-{@code javac} baseline check timed out. */
+  private final List<String> javacBaselineTimeouts = new ArrayList<>();
 
   /** How many families the growth oracle has checked. */
   private int growthFamilies;
 
   /** How many families the arguments selected for the growth oracle. */
   private int growthSelected;
+
+  /** How many unlisted growth runs have timed out; capped at {@link #MAX_GROWTH_TIMEOUTS}. */
+  private int newGrowthTimeouts;
+
+  /** True only when remaining growth work was actually skipped after hitting the timeout cap. */
+  private boolean growthStoppedByTimeouts;
+
+  /** Which oracle kinds ran, used to scope "Known findings not seen in this run". */
+  private boolean ranSeeds;
+
+  private boolean ranDivergenceOracles;
+  private boolean ranGrowth;
 
   private final Map<GroupKey, Group> groups = new TreeMap<>();
   private final Map<String, Integer> counters = new TreeMap<>();
@@ -217,6 +297,8 @@ public final class OracleRunner {
   private final Map<String, Long> millis = new TreeMap<>();
 
   private final Duration runTimeout;
+  private final Duration growthRunTimeout;
+  private final Duration javacBaselineTimeout;
 
   /** The names of the mutators whose candidates the crash oracle draws mutants from. */
   private final ImmutableList<String> mutators;
@@ -224,11 +306,13 @@ public final class OracleRunner {
   /**
    * The one thread that runs NullAway; a daemon, so a run it never finishes does not keep the JVM.
    */
-  private final ExecutorService runs;
+  private ExecutorService runs;
 
   private @Nullable Thread runThread;
 
-  /** The origin of the input of the NullAway run that took longer than the timeout, or null. */
+  /**
+   * The origin of the input of the seed NullAway run that took longer than the timeout, or null.
+   */
   private @Nullable String timedOut;
 
   /** Thrown by {@link #check} once a NullAway run took longer than the timeout. */
@@ -337,15 +421,39 @@ public final class OracleRunner {
     this.known = known;
     this.compiler = compiler;
     this.runTimeout = runTimeout;
+    this.growthRunTimeout =
+        runTimeout.compareTo(GROWTH_RUN_TIMEOUT) < 0 ? runTimeout : GROWTH_RUN_TIMEOUT;
+    this.javacBaselineTimeout =
+        this.growthRunTimeout.compareTo(JAVAC_BASELINE_TIMEOUT) < 0
+            ? this.growthRunTimeout
+            : JAVAC_BASELINE_TIMEOUT;
     this.mutators = ImmutableList.copyOf(mutators);
-    this.runs =
-        Executors.newSingleThreadExecutor(
-            r -> {
-              Thread thread = new Thread(r, "nullaway-oracles-run");
-              thread.setDaemon(true);
-              runThread = thread;
-              return thread;
-            });
+    this.runs = newRunExecutor();
+  }
+
+  /** Creates a single-daemon-thread executor for compiling inputs sequentially. */
+  private ExecutorService newRunExecutor() {
+    return Executors.newSingleThreadExecutor(r -> {
+      Thread thread = new Thread(r, "nullaway-oracles-run");
+      thread.setDaemon(true);
+      runThread = thread;
+      return thread;
+    });
+  }
+
+  /**
+   * Abandons a hung worker thread and spins up a fresh executor and compiler so subsequent growth
+   * families can still run.
+   *
+   * <p>The abandoned daemon thread cannot be forcibly terminated in Java and may keep running in
+   * the background until JVM exit. Because {@link GrowthOracle} triggers on per-thread CPU time and
+   * per-thread allocated bytes whenever the JVM supports them, a hung background thread does not
+   * skew measurements on the replacement worker thread.
+   */
+  private void resetRunExecutor() {
+    runs.shutdownNow();
+    compiler = compiler.freshCopy();
+    runs = newRunExecutor();
   }
 
   /** Runs the oracles with the arguments the class comment lists. */
@@ -369,17 +477,24 @@ public final class OracleRunner {
         relationNames == null || List.of(relationNames.split(",")).contains(BYTECODE);
     Duration budget = Duration.ofMinutes(Long.parseLong(args.getOrDefault("--max-minutes", "60")));
 
+    List<String> seedSources = List.of(args.getOrDefault("--seeds", "tests").split(","));
     ImmutableList<Input> seeds =
-        inputs(
-                List.of(args.getOrDefault("--seeds", "tests").split(",")),
-                List.of(args.getOrDefault("--generator-seeds", "1").split(",")))
+        inputs(seedSources, List.of(args.getOrDefault("--generator-seeds", "1").split(",")))
             .stream()
             .filter(i -> i.seed().name().contains(filter))
             .filter(i -> i.config() == null || configs.contains(i.config()))
             .limit(limit)
             .collect(ImmutableList.toImmutableList());
+    ImmutableList<GrowthFamily> selectedFamilies = families(seedSources, filter);
     System.out.println(
-        "Seeds: " + seeds.size() + ", configurations: " + configs + ", JDK " + Runtime.version());
+        "Seeds: "
+            + seeds.size()
+            + ", growth families: "
+            + selectedFamilies.size()
+            + ", configurations: "
+            + configs
+            + ", JDK "
+            + Runtime.version());
 
     OracleRunner runner =
         new OracleRunner(
@@ -420,9 +535,7 @@ public final class OracleRunner {
       }
     }
     runner.checkGrowth(
-        families(List.of(args.getOrDefault("--seeds", "tests").split(",")), filter),
-        GROWTH_CONFIGS.stream().filter(configs::contains).toList(),
-        deadline);
+        selectedFamilies, GROWTH_CONFIGS.stream().filter(configs::contains).toList(), deadline);
     Duration elapsed = Duration.between(started, Instant.now());
     Path out = Path.of(OUT);
     String summary = runner.writeReport(out, done, seeds.size(), elapsed);
@@ -462,7 +575,7 @@ public final class OracleRunner {
         }
         continue;
       }
-      if (source.equals(BOUND_GRAPHS)) {
+      if (source.equals(GROWTH) || source.equals(BOUND_GRAPHS)) {
         // main hands these to the growth oracle, which checks families rather than seeds.
         continue;
       }
@@ -480,6 +593,8 @@ public final class OracleRunner {
             "Unknown seed source '"
                 + source
                 + "'; known: tests, generated, samples:<dir>, files:<dir>, files-marked:<dir>, "
+                + GROWTH
+                + ", "
                 + BOUND_GRAPHS);
       }
       seeds.forEach(s -> result.add(new Input(s, null)));
@@ -523,16 +638,15 @@ public final class OracleRunner {
           RELATIONS.stream()
               .filter(r -> r.name().equals(name))
               .findFirst()
-              .orElseThrow(
-                  () ->
-                      new IllegalArgumentException(
-                          "Unknown relation '"
-                              + name
-                              + "'; known: "
-                              + RELATIONS.stream().map(Relation::name).toList()
-                              + ", "
-                              + BYTECODE
-                              + ", none")));
+              .orElseThrow(() ->
+                  new IllegalArgumentException(
+                      "Unknown relation '"
+                          + name
+                          + "'; known: "
+                          + RELATIONS.stream().map(Relation::name).toList()
+                          + ", "
+                          + BYTECODE
+                          + ", none")));
     }
     return result.build();
   }
@@ -591,6 +705,10 @@ public final class OracleRunner {
       boolean bytecode,
       long randomSeed,
       int mutants) {
+    ranSeeds = true;
+    if (!relations.isEmpty() || bytecode) {
+      ranDivergenceOracles = true;
+    }
     ImmutableList<Mutation> candidates;
     try {
       candidates = candidates(seed);
@@ -758,14 +876,14 @@ public final class OracleRunner {
   }
 
   /**
-   * The outcome of one NullAway run and its wall-clock time.
+   * The outcome of one NullAway run and its resource usage.
    *
    * @param outcome how the run ended
-   * @param elapsed the time from submitting the run to its outcome
+   * @param metrics wall-clock time, CPU time, and thread-allocated bytes
    */
-  private record TimedOutcome(Outcome outcome, Duration elapsed) {}
+  private record TimedOutcome(Outcome outcome, Metrics metrics) {}
 
-  /** Like {@link #run}, and also returns the time the run took. */
+  /** Like {@link #run}, and also returns the metrics the run consumed. */
   private TimedOutcome timedRun(
       String kind,
       String origin,
@@ -775,15 +893,18 @@ public final class OracleRunner {
       @Nullable Path classes,
       ImmutableList<Source> reproduction) {
     long started = System.nanoTime();
-    Future<Outcome> run = runs.submit(() -> compiler.runNullAway(sources, options, classes));
-    Outcome outcome;
+    Compiler activeCompiler = compiler;
+    Future<Measured<Outcome>> run =
+        runs.submit(() ->
+            GrowthOracle.measure(() -> activeCompiler.runNullAway(sources, options, classes)));
+    Measured<Outcome> measured;
     try {
-      outcome = run.get(runTimeout.toMillis(), TimeUnit.MILLISECONDS);
+      measured = run.get(runTimeout.toMillis(), TimeUnit.MILLISECONDS);
     } catch (TimeoutException e) {
       millis.merge(kind, (System.nanoTime() - started) / 1_000_000, Long::sum);
       count(kind + ": TIMEOUT");
       timedOut = origin;
-      recordCrash(config, origin, reproduction, timeoutTrace());
+      recordCrash(config, origin, reproduction, timeoutTrace(runTimeout));
       throw new RunTimedOutException(
           "NullAway ran longer than " + runTimeout.toSeconds() + " s on " + origin, e);
     } catch (ExecutionException e) {
@@ -796,50 +917,101 @@ public final class OracleRunner {
     }
     long nanos = System.nanoTime() - started;
     millis.merge(kind, nanos / 1_000_000, Long::sum);
+    Outcome outcome = measured.value();
     count(kind + ": " + outcome.status());
     if (outcome.status() == Status.CRASH) {
       recordCrash(config, origin, reproduction, outcome.detail());
     }
-    return new TimedOutcome(outcome, Duration.ofNanos(nanos));
+    return new TimedOutcome(outcome, measured.metrics());
   }
 
   /**
-   * Returns the families of the growth oracle that {@code sources} select, all of them where they
-   * name {@value #BOUND_GRAPHS} and none otherwise, keeping those whose name contains {@code
-   * filter}.
+   * Returns the families of the growth oracle that {@code sources} select: every {@link
+   * GrowthFamily} when {@code sources} names {@value #GROWTH}, the {@link BoundGraphGenerator}
+   * subset when it names {@value #BOUND_GRAPHS}, and none otherwise, keeping those whose {@code
+   * "<kind> <name>"} contains {@code filter}.
    */
-  static ImmutableList<BoundGraphGenerator.Family> families(List<String> sources, String filter) {
-    if (!sources.contains(BOUND_GRAPHS)) {
+  static ImmutableList<GrowthFamily> families(List<String> sources, String filter) {
+    ImmutableList<? extends GrowthFamily> pool;
+    if (sources.contains(GROWTH)) {
+      pool = GrowthFamily.all();
+    } else if (sources.contains(BOUND_GRAPHS)) {
+      pool = BoundGraphGenerator.families();
+    } else {
       return ImmutableList.of();
     }
-    return BoundGraphGenerator.families().stream()
-        .filter(f -> f.name().contains(filter))
+    return pool.stream()
+        .filter(f -> (f.kind() + " " + f.name()).contains(filter))
         .collect(ImmutableList.toImmutableList());
   }
 
   /**
-   * Checks each of {@code families} under each of {@code configs} in turn until {@code deadline}
-   * passes, unless a run of the seeds already took longer than the timeout. A family run that does
-   * stops the remaining families.
+   * Runs a brief warmup before measuring the first growth family so cold JIT compilation does not
+   * skew small sizes.
    */
-  void checkGrowth(
-      List<BoundGraphGenerator.Family> families, List<String> configs, Instant deadline) {
+  private void warmupGrowth(String config) {
+    ImmutableList<String> options = CONFIGS.get(config);
+    ImmutableList<Source> sources = ImmutableList.of(WARMUP_SOURCE);
+    for (int i = 0; i < GROWTH_WARMUP_RUNS; i++) {
+      Compiler activeCompiler = compiler;
+      Future<Outcome> run = runs.submit(() -> activeCompiler.runNullAway(sources, options, null));
+      try {
+        run.get(growthRunTimeout.toMillis(), TimeUnit.MILLISECONDS);
+      } catch (TimeoutException e) {
+        run.cancel(true);
+        resetRunExecutor();
+        return;
+      } catch (ExecutionException | InterruptedException e) {
+        if (e instanceof InterruptedException) {
+          Thread.currentThread().interrupt();
+        }
+        return;
+      }
+    }
+    Compiler activeCompiler = compiler;
+    Future<Boolean> javacWarmup =
+        runs.submit(() -> activeCompiler.compileWithoutNullAwayInMemory(sources));
+    try {
+      javacWarmup.get(javacBaselineTimeout.toMillis(), TimeUnit.MILLISECONDS);
+    } catch (TimeoutException e) {
+      javacWarmup.cancel(true);
+      resetRunExecutor();
+    } catch (ExecutionException | InterruptedException e) {
+      if (e instanceof InterruptedException) {
+        Thread.currentThread().interrupt();
+      }
+    }
+  }
+
+  /**
+   * Checks each of {@code families} under each of {@code configs} in turn until {@code deadline}
+   * passes, unless a run of the seeds already took longer than the timeout. A growth timeout
+   * records a finding and switches to a fresh worker thread so remaining families can still run.
+   * Only unlisted timeouts count toward {@link #MAX_GROWTH_TIMEOUTS}, and {@link
+   * #growthStoppedByTimeouts} is set only if remaining work is actually skipped.
+   */
+  void checkGrowth(List<? extends GrowthFamily> families, List<String> configs, Instant deadline) {
     growthSelected = configs.isEmpty() ? 0 : families.size();
-    if (timedOut != null || configs.isEmpty()) {
+    if (timedOut != null || configs.isEmpty() || families.isEmpty()) {
       return;
     }
-    for (BoundGraphGenerator.Family family : families) {
+    ranGrowth = true;
+    warmupGrowth(configs.get(0));
+    for (GrowthFamily family : families) {
       if (Instant.now().isAfter(deadline)) {
         System.out.println("Stopped at the time budget after " + growthFamilies + " families");
         return;
       }
-      try {
-        for (String config : configs) {
-          checkGrowth(family, config);
-        }
-      } catch (RunTimedOutException e) {
-        System.out.println(e.getMessage());
+      if (newGrowthTimeouts >= MAX_GROWTH_TIMEOUTS) {
+        growthStoppedByTimeouts = true;
         return;
+      }
+      for (String config : configs) {
+        if (newGrowthTimeouts >= MAX_GROWTH_TIMEOUTS) {
+          growthStoppedByTimeouts = true;
+          return;
+        }
+        checkGrowth(family, config);
       }
       growthFamilies++;
     }
@@ -847,49 +1019,125 @@ public final class OracleRunner {
 
   /**
    * Checks {@code family} with {@link GrowthOracle} under {@code config}, a key of {@link
-   * #CONFIGS}, and records a finding if its time grew too fast.
-   *
-   * @throws RunTimedOutException if one run took longer than the timeout, after recording it as a
-   *     crash
+   * #CONFIGS}, and records a finding if its cost grew too fast or timed out.
    */
-  void checkGrowth(BoundGraphGenerator.Family family, String config) {
+  void checkGrowth(GrowthFamily family, String config) {
+    ranGrowth = true;
     ImmutableList<String> options = CONFIGS.get(config);
     GrowthOracle.Finding finding =
         GrowthOracle.check(
             family,
             config,
-            (depth, source) -> {
-              TimedOutcome run =
-                  timedRun(
-                      BOUND_GRAPHS,
-                      family.name() + " at depth " + depth,
-                      config,
-                      options,
-                      ImmutableList.of(source),
-                      null,
-                      ImmutableList.of(source));
-              return run.outcome().status() == Status.OK ? run.elapsed() : null;
+            (size, source) -> runGrowthStep(family, config, options, size, source),
+            (size, source) ->
+                runJavacBaseline(
+                    family.kind(),
+                    family.kind() + " " + family.name() + " at size " + size + " under " + config,
+                    source),
+            skip -> {
+              javacSkips.add(skip);
+              count(skip.family().kind() + ": javac-intrinsic-skip");
             });
     if (finding != null) {
       growth.put(growthKey(finding), finding);
     }
   }
 
-  /** Returns the key of {@code finding} in {@link #growth}, which orders by configuration first. */
+  /** Runs one size of a growth family with {@link #growthRunTimeout}. */
+  private StepOutcome runGrowthStep(
+      GrowthFamily family, String config, List<String> options, int size, Source source) {
+    String kind = family.kind();
+    String origin = kind + " " + family.name() + " at size " + size;
+    ImmutableList<Source> sources = ImmutableList.of(source);
+    long started = System.nanoTime();
+    Compiler activeCompiler = compiler;
+    Future<Measured<Outcome>> future =
+        runs.submit(
+            () -> GrowthOracle.measure(() -> activeCompiler.runNullAway(sources, options, null)));
+    Measured<Outcome> measured;
+    try {
+      measured = future.get(growthRunTimeout.toMillis(), TimeUnit.MILLISECONDS);
+    } catch (TimeoutException e) {
+      millis.merge(kind, (System.nanoTime() - started) / 1_000_000, Long::sum);
+      count(kind + ": TIMEOUT");
+      String trace = timeoutTrace(growthRunTimeout);
+      future.cancel(true);
+      boolean isKnown = known.growth(config, kind, family.name()).isPresent();
+      if (!isKnown) {
+        newGrowthTimeouts++;
+      }
+      resetRunExecutor();
+      System.out.println("Growth run exceeded " + growthRunTimeout.toSeconds() + " s on " + origin);
+      return StepOutcome.timedOut(growthRunTimeout, trace);
+    } catch (ExecutionException e) {
+      Throwables.throwIfUnchecked(e.getCause());
+      throw new IllegalStateException(e.getCause());
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException(e);
+    }
+    millis.merge(kind, (System.nanoTime() - started) / 1_000_000, Long::sum);
+    Outcome outcome = measured.value();
+    count(kind + ": " + outcome.status());
+    if (outcome.status() == Status.CRASH) {
+      recordCrash(config, origin, sources, outcome.detail());
+      return StepOutcome.skipped();
+    }
+    if (outcome.status() == Status.INVALID) {
+      String firstLine = outcome.detail().lines().findFirst().orElse("invalid source");
+      growthInvalid.add(origin + " under `" + config + "`: " + firstLine);
+      return StepOutcome.skipped();
+    }
+    return StepOutcome.ok(measured.metrics());
+  }
+
+  /**
+   * Measures plain {@code javac} on a candidate or timed-out growth finding so {@code
+   * javac}-intrinsic blowups are filtered or distinguished clearly in the report.
+   */
+  private BaselineOutcome runJavacBaseline(String kind, String origin, Source source) {
+    ImmutableList<Source> sources = ImmutableList.of(source);
+    long started = System.nanoTime();
+    Compiler activeCompiler = compiler;
+    Future<Measured<Boolean>> future =
+        runs.submit(() ->
+            GrowthOracle.measure(() -> activeCompiler.compileWithoutNullAwayInMemory(sources)));
+    try {
+      Measured<Boolean> measured =
+          future.get(javacBaselineTimeout.toMillis(), TimeUnit.MILLISECONDS);
+      millis.merge(kind + " javac-baseline", (System.nanoTime() - started) / 1_000_000, Long::sum);
+      return measured.value() ? BaselineOutcome.ok(measured.metrics()) : BaselineOutcome.failed();
+    } catch (TimeoutException e) {
+      millis.merge(kind + " javac-baseline", (System.nanoTime() - started) / 1_000_000, Long::sum);
+      count(kind + ": javac-baseline-timeout");
+      javacBaselineTimeouts.add(origin);
+      future.cancel(true);
+      resetRunExecutor();
+      return BaselineOutcome.timeout();
+    } catch (ExecutionException e) {
+      Throwables.throwIfUnchecked(e.getCause());
+      throw new IllegalStateException(e.getCause());
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException(e);
+    }
+  }
+
+  /** Returns the key of {@code finding} in {@link #growth}, ordering by config, kind, then name. */
   private static String growthKey(GrowthOracle.Finding finding) {
-    return finding.config() + "\t" + finding.family().name();
+    return finding.config() + "\t" + finding.family().kind() + "\t" + finding.family().name();
   }
 
   /**
    * Returns the stack of the thread that runs NullAway, printed as the stack trace of a {@link
    * TimeoutException}, so that {@link CrashSignature} names the NullAway method the run was in.
    */
-  private String timeoutTrace() {
+  private String timeoutTrace(Duration limit) {
     StringBuilder trace =
         new StringBuilder(
             TimeoutException.class.getName()
                 + ": NullAway ran longer than "
-                + runTimeout.toSeconds()
+                + limit.toSeconds()
                 + " s\n");
     StackTraceElement[] frames =
         runThread == null ? new StackTraceElement[0] : runThread.getStackTrace();
@@ -1002,17 +1250,28 @@ public final class OracleRunner {
     return newCrashes().findAny().isPresent();
   }
 
+  /** Returns whether selected growth families were left unchecked. */
+  boolean growthIncomplete() {
+    return growthSelected > 0 && growthFamilies < growthSelected;
+  }
+
   /**
-   * Returns whether the run fails: it saw a new crash signature or a new growth finding, or a
-   * NullAway run took longer than the timeout, known or not, which left the remaining seeds
-   * unchecked.
+   * Returns whether the run fails: it saw a new crash signature, a new growth finding, an invalid
+   * generated growth program, an incomplete growth run (time budget or timeout cap), or a seed
+   * NullAway run that took longer than the timeout.
    */
   boolean failed() {
-    return foundNewCrash() || newGrowth().findAny().isPresent() || timedOut != null;
+    return foundNewCrash()
+        || newGrowth().findAny().isPresent()
+        || !growthInvalid.isEmpty()
+        || timedOut != null
+        || growthStoppedByTimeouts
+        || growthIncomplete();
   }
 
   private Stream<GrowthOracle.Finding> newGrowth() {
-    return growth.values().stream().filter(f -> known.growth(f.family().name()).isEmpty());
+    return growth.values().stream()
+        .filter(f -> known.growth(f.config(), f.family().kind(), f.family().name()).isEmpty());
   }
 
   private Stream<Crash> newCrashes() {
@@ -1080,29 +1339,64 @@ public final class OracleRunner {
     for (GrowthOracle.Finding finding : growth.values()) {
       Path dir = out.resolve(growthDirectory(finding));
       writeSources(dir.resolve("src"), List.of(finding.source()));
-      StringBuilder table = new StringBuilder("| Depth | Seconds |\n| --- | --- |\n");
+      StringBuilder table =
+          new StringBuilder("| Size | Wall | CPU | Allocated |\n| --- | --- | --- | --- |\n");
       for (GrowthOracle.Measurement m : finding.measurements()) {
         table
             .append("| ")
-            .append(m.depth())
+            .append(m.size())
             .append(" | ")
-            .append(seconds(m.elapsed()))
+            .append(seconds(m.metrics().elapsed()))
+            .append(" | ")
+            .append(optionalSeconds(m.metrics().cpuTime()))
+            .append(" | ")
+            .append(optionalMiB(m.metrics().allocatedBytes()))
             .append(" |\n");
       }
+      String baselineNote;
+      if (finding.javacBaseline() != null) {
+        baselineNote =
+            "\nPlain `javac` at size "
+                + finding.slow().size()
+                + ": "
+                + formatMetrics(finding.javacBaseline())
+                + "\n";
+      } else if (finding.javacBaselineTimedOut()) {
+        baselineNote =
+            "\nPlain `javac` at size "
+                + finding.slow().size()
+                + " timed out after "
+                + javacBaselineTimeout.toSeconds()
+                + " s.\n";
+      } else {
+        baselineNote = "";
+      }
+      String traceSection =
+          finding.timedOut() && !finding.detail().isEmpty()
+              ? "\n```text\n" + finding.detail() + "\n```\n"
+              : "";
       Files.writeString(
           dir.resolve("README.md"),
           "# "
+              + finding.family().kind()
+              + ": "
               + finding.family().name()
               + "\n\nKnown: "
-              + known.growth(finding.family().name()).map(Verdict::toString).orElse("no, new")
+              + known
+                  .growth(finding.config(), finding.family().kind(), finding.family().name())
+                  .map(Verdict::toString)
+                  .orElse("no, new")
               + "\n\nConfiguration: `"
               + finding.config()
               + "` "
               + CONFIGS.get(finding.config())
-              + "\n\nThe run at depth "
-              + finding.slow().depth()
-              + " was slow; `src` holds its program.\n\n"
-              + table);
+              + "\n\nThe run at size "
+              + finding.slow().size()
+              + (finding.timedOut() ? " timed out" : " was slow")
+              + "; `src` holds its program.\n\n"
+              + table
+              + baselineNote
+              + traceSection);
     }
     String summary = summary(done, selected, elapsed);
     Files.writeString(out.resolve("summary.md"), summary);
@@ -1112,27 +1406,26 @@ public final class OracleRunner {
   }
 
   /**
-   * Returns every new crash signature and divergence group as a line of the {@link KnownFindings}
-   * format, with {@code TODO} for the verdict, which a person replaces before copying the line into
-   * {@value #KNOWN}.
+   * Returns every new crash signature, growth finding, and divergence group as a line of the {@link
+   * KnownFindings} format, with {@code TODO} for the verdict, which a person replaces before
+   * copying the line into {@value #KNOWN}.
    */
   private String newFindings() {
     StringBuilder lines = new StringBuilder();
     newCrashes().forEach(c -> lines.append("crash\t").append(c.signature()).append("\tTODO\n"));
-    // A family slow under two configurations takes one entry, which matches it under both.
     newGrowth()
-        .map(f -> "growth\t" + f.family().name().replace(' ', '\t') + "\tTODO\n")
+        .map(f ->
+            String.join("\t", "growth", f.config(), f.family().kind(), f.family().name(), "TODO")
+                + "\n")
         .distinct()
         .forEach(lines::append);
-    groups.forEach(
-        (k, g) -> {
-          if (g.verdict() == null) {
-            lines
-                .append(
-                    String.join("\t", "divergence", k.relation(), k.seed(), k.side(), k.template()))
-                .append("\tTODO\n");
-          }
-        });
+    groups.forEach((k, g) -> {
+      if (g.verdict() == null) {
+        lines
+            .append(String.join("\t", "divergence", k.relation(), k.seed(), k.side(), k.template()))
+            .append("\tTODO\n");
+      }
+    });
     return lines.toString();
   }
 
@@ -1145,29 +1438,58 @@ public final class OracleRunner {
     return String.format(Locale.ROOT, "%.2f s", elapsed.toMillis() / 1000.0);
   }
 
+  private static String optionalSeconds(@Nullable Duration duration) {
+    return duration == null ? "n/a" : seconds(duration);
+  }
+
+  private static String optionalMiB(long bytes) {
+    return bytes < 0 ? "n/a" : String.format(Locale.ROOT, "%.1f MiB", bytes / (1024.0 * 1024.0));
+  }
+
+  /** Formats wall-clock time, CPU time, and allocated MiB when available. */
+  private static String formatMetrics(Metrics metrics) {
+    StringBuilder sb = new StringBuilder(seconds(metrics.elapsed()));
+    if (metrics.cpuTime() != null) {
+      sb.append(" (CPU ").append(seconds(metrics.cpuTime())).append(')');
+    }
+    if (metrics.allocatedBytes() >= 0) {
+      sb.append(", ").append(optionalMiB(metrics.allocatedBytes()));
+    }
+    return sb.toString();
+  }
+
   /**
-   * Returns a line for one growth finding: the family, the configuration, the slow depth, and the
-   * depth before it.
+   * Returns a line for one growth finding: the kind, family, configuration, slow size, prior size,
+   * and plain-{@code javac} baseline if measured.
    */
   private String growthLine(GrowthOracle.Finding finding) {
     ImmutableList<GrowthOracle.Measurement> m = finding.measurements();
     GrowthOracle.Measurement slow = finding.slow();
-    return code(finding.family().name())
-        + " under `"
-        + finding.config()
-        + "`: depth "
-        + slow.depth()
-        + " took "
-        + seconds(slow.elapsed())
-        + (m.size() > 1
-            ? ", depth "
-                + m.get(m.size() - 2).depth()
-                + " took "
-                + seconds(m.get(m.size() - 2).elapsed())
-            : "")
-        + " ("
-        + growthDirectory(finding)
-        + ")";
+    StringBuilder line =
+        new StringBuilder()
+            .append(code(finding.family().kind() + ": " + finding.family().name()))
+            .append(" under `")
+            .append(finding.config())
+            .append("`: size ")
+            .append(slow.size())
+            .append(finding.timedOut() ? " timed out after " : " took ")
+            .append(formatMetrics(slow.metrics()));
+    if (m.size() > 1) {
+      GrowthOracle.Measurement prev = m.get(m.size() - 2);
+      line.append(", size ")
+          .append(prev.size())
+          .append(" took ")
+          .append(formatMetrics(prev.metrics()));
+    }
+    if (finding.javacBaseline() != null) {
+      line.append("; plain javac: ").append(formatMetrics(finding.javacBaseline()));
+    } else if (finding.javacBaselineTimedOut()) {
+      line.append("; plain javac timed out after ")
+          .append(javacBaselineTimeout.toSeconds())
+          .append(" s");
+    }
+    line.append(" (").append(growthDirectory(finding)).append(')');
+    return line.toString();
   }
 
   private String crashDirectory(Crash crash) {
@@ -1198,6 +1520,13 @@ public final class OracleRunner {
         .append(growth.size() - newGrowth)
         .append(" |\n\n");
     s.append(compilations()).append('\n');
+    if (growthIncomplete()) {
+      s.append("Growth checking was incomplete: ")
+          .append(growthFamilies)
+          .append(" of ")
+          .append(growthSelected)
+          .append(" selected families finished.\n\n");
+    }
     int rewriteFailures =
         counters.entrySet().stream()
             .filter(e -> e.getKey().endsWith(": " + REWRITE_FAILED))
@@ -1230,6 +1559,30 @@ public final class OracleRunner {
       s.append("None.\n");
     }
     newGrowth().forEach(f -> s.append("- ").append(growthLine(f)).append('\n'));
+    if (!growthInvalid.isEmpty()) {
+      s.append("\n### Invalid growth programs\n\n");
+      growthInvalid.forEach(item -> s.append("- ").append(item).append('\n'));
+    }
+    if (!javacSkips.isEmpty()) {
+      s.append("\n### Javac-intrinsic growth skips\n\n");
+      for (JavacSkip skip : javacSkips) {
+        s.append("- ")
+            .append(code(skip.family().kind() + ": " + skip.family().name()))
+            .append(" under `")
+            .append(skip.config())
+            .append("` at size ")
+            .append(skip.size())
+            .append(": NullAway ")
+            .append(formatMetrics(skip.withNullAway()))
+            .append(", plain javac ")
+            .append(formatMetrics(skip.plainJavac()))
+            .append('\n');
+      }
+    }
+    if (!javacBaselineTimeouts.isEmpty()) {
+      s.append("\n### Javac baseline timeouts\n\n");
+      javacBaselineTimeouts.forEach(origin -> s.append("- ").append(origin).append('\n'));
+    }
     s.append("\n### New divergence groups\n\n");
     int shown = 0;
     for (Map.Entry<GroupKey, Group> e : groups.entrySet()) {
@@ -1262,6 +1615,21 @@ public final class OracleRunner {
     return s.toString();
   }
 
+  /** Returns whether a known-findings entry belongs to an oracle kind that ran. */
+  private boolean entryAppliesToRun(KnownFindings.Entry entry) {
+    if (!ranSeeds && !ranDivergenceOracles && !ranGrowth) {
+      return true;
+    }
+    int tab = entry.key().indexOf('\t');
+    String kind = tab < 0 ? entry.key() : entry.key().substring(0, tab);
+    return switch (kind) {
+      case "crash" -> ranSeeds || ranGrowth;
+      case "divergence" -> ranDivergenceOracles;
+      case "growth" -> ranGrowth;
+      default -> true;
+    };
+  }
+
   /** Returns the full report. */
   private String report(int done, int selected, Duration elapsed) {
     StringBuilder r = new StringBuilder("# NullAway oracles\n\n");
@@ -1279,7 +1647,34 @@ public final class OracleRunner {
     r.append("\n## Known growth findings\n\n");
     growthList(
         r,
-        growth.values().stream().filter(f -> known.growth(f.family().name()).isPresent()).toList());
+        growth.values().stream()
+            .filter(f -> known.growth(f.config(), f.family().kind(), f.family().name()).isPresent())
+            .toList());
+
+    if (!growthInvalid.isEmpty()) {
+      r.append("\n## Invalid growth programs\n\n");
+      growthInvalid.forEach(item -> r.append("- ").append(item).append('\n'));
+    }
+    if (!javacSkips.isEmpty()) {
+      r.append("\n## Javac-intrinsic growth skips\n\n");
+      for (JavacSkip skip : javacSkips) {
+        r.append("- ")
+            .append(code(skip.family().kind() + ": " + skip.family().name()))
+            .append(" under `")
+            .append(skip.config())
+            .append("` at size ")
+            .append(skip.size())
+            .append(": NullAway ")
+            .append(formatMetrics(skip.withNullAway()))
+            .append(", plain javac ")
+            .append(formatMetrics(skip.plainJavac()))
+            .append('\n');
+      }
+    }
+    if (!javacBaselineTimeouts.isEmpty()) {
+      r.append("\n## Javac baseline timeouts\n\n");
+      javacBaselineTimeouts.forEach(origin -> r.append("- ").append(origin).append('\n'));
+    }
 
     r.append("\n## New divergence groups\n\n");
     groupTable(r, false);
@@ -1287,7 +1682,8 @@ public final class OracleRunner {
     groupTable(r, true);
 
     r.append("\n## Known findings not seen in this run\n\n");
-    ImmutableList<KnownFindings.Entry> unmatched = known.unmatched();
+    List<KnownFindings.Entry> unmatched =
+        known.unmatched().stream().filter(this::entryAppliesToRun).toList();
     if (unmatched.isEmpty()) {
       r.append("None.\n");
     }
@@ -1313,6 +1709,28 @@ public final class OracleRunner {
   }
 
   private String header(int done, int selected, Duration elapsed) {
+    String stopNote;
+    if (timedOut != null) {
+      stopNote =
+          " (stopped after a NullAway run took longer than "
+              + runTimeout.toSeconds()
+              + " s on "
+              + timedOut
+              + ")";
+    } else if (growthStoppedByTimeouts) {
+      stopNote =
+          " (stopped remaining growth families after "
+              + newGrowthTimeouts
+              + " unlisted timeouts of "
+              + growthRunTimeout.toSeconds()
+              + " s)";
+    } else if (growthIncomplete()) {
+      stopNote = " (stopped at the time budget with growth families incomplete)";
+    } else if (done < selected) {
+      stopNote = " (stopped at the time budget)";
+    } else {
+      stopNote = "";
+    }
     return "JDK "
         + Runtime.version()
         + ", "
@@ -1323,13 +1741,7 @@ public final class OracleRunner {
         + (growthSelected > 0
             ? " and " + growthFamilies + " of " + growthSelected + " growth families"
             : "")
-        + (timedOut != null
-            ? " (stopped after a NullAway run took longer than "
-                + runTimeout.toSeconds()
-                + " s on "
-                + timedOut
-                + ")"
-            : done < selected ? " (stopped at the time budget)" : "")
+        + stopNote
         + ", "
         + elapsed.toMinutes()
         + " min "
@@ -1382,35 +1794,38 @@ public final class OracleRunner {
     for (GrowthOracle.Finding finding : list) {
       r.append("- ")
           .append(growthLine(finding))
-          .append(known.growth(finding.family().name()).map(v -> ", " + v).orElse(""))
+          .append(
+              known
+                  .growth(finding.config(), finding.family().kind(), finding.family().name())
+                  .map(v -> ", " + v)
+                  .orElse(""))
           .append('\n');
     }
   }
 
   private void groupTable(StringBuilder r, boolean knownGroups) {
     StringBuilder rows = new StringBuilder();
-    groups.forEach(
-        (k, g) -> {
-          if ((g.verdict() != null) == knownGroups) {
-            rows.append("| ")
-                .append(k.relation())
-                .append(" | ")
-                .append(code(k.seed()))
-                .append(" | ")
-                .append(k.side())
-                .append(" | ")
-                .append(code(k.template()))
-                .append(" | ")
-                .append(String.join(", ", g.configs()))
-                .append(" | [")
-                .append(g.example())
-                .append("](")
-                .append(g.example())
-                .append("/README.md) |")
-                .append(knownGroups ? " " + g.verdict() + " |" : "")
-                .append('\n');
-          }
-        });
+    groups.forEach((k, g) -> {
+      if ((g.verdict() != null) == knownGroups) {
+        rows.append("| ")
+            .append(k.relation())
+            .append(" | ")
+            .append(code(k.seed()))
+            .append(" | ")
+            .append(k.side())
+            .append(" | ")
+            .append(code(k.template()))
+            .append(" | ")
+            .append(String.join(", ", g.configs()))
+            .append(" | [")
+            .append(g.example())
+            .append("](")
+            .append(g.example())
+            .append("/README.md) |")
+            .append(knownGroups ? " " + g.verdict() + " |" : "")
+            .append('\n');
+      }
+    });
     if (rows.length() == 0) {
       r.append("None.\n");
       return;
