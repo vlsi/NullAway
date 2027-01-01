@@ -1,0 +1,133 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#      https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Weekly JMH Benchmarks & Third-Party Overhead
+
+on:
+  schedule:
+    # Run weekly on Sunday at 03:00 UTC.
+    - cron: '0 3 * * 0'
+  workflow_dispatch:
+    inputs:
+      run_jmh:
+        description: 'Run full-precision JMH benchmarks with GC and JFR profiling'
+        type: boolean
+        default: true
+      run_third_party:
+        description: 'Measure NullAway build overhead on pinned third-party projects'
+        type: boolean
+        default: true
+      projects:
+        description: 'Comma-separated third-party projects from continuous-integration.yml'
+        type: string
+        default: 'caffeine,reactor-core,spring-framework,calcite'
+
+permissions: {}
+
+jobs:
+  weekly-benchmarks:
+    if: github.repository == 'apache/nullaway' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    # Never cancel an active GCP benchmark VM run mid-flight so the VM is not left running.
+    concurrency:
+      group: gcp-jmh-vm
+      cancel-in-progress: false
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+
+      - name: Run weekly benchmark helper unit tests
+        run: python3 -B -m unittest discover -s scripts -p 'test_weekly_benchmarks.py'
+
+      - id: auth
+        name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY_1 }}
+
+      - name: Set up Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - id: start_vm
+        name: Start GCP benchmark VM
+        run: gcloud compute instances start nullway-jmh --zone=us-central1-a
+
+      - id: run_benchmarks
+        name: Run weekly benchmarks on GCP VM
+        timeout-minutes: 300
+        env:
+          RUN_JMH: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.run_jmh) || 'true' }}
+          RUN_THIRD_PARTY: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.run_third_party) || 'true' }}
+          PROJECTS: ${{ github.event_name == 'workflow_dispatch' && inputs.projects || 'caffeine,reactor-core,spring-framework,calcite' }}
+          NULLAWAY_SHA: ${{ github.sha }}
+          NULLAWAY_REPO_SLUG: ${{ github.repository }}
+        run: bash ./.github/workflows/run_weekly_gcp_benchmarks.sh --run
+
+      - name: Fetch weekly benchmark results from GCP VM
+        if: always() && steps.start_vm.outcome != 'skipped'
+        env:
+          RUN_JMH: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.run_jmh) || 'true' }}
+          RUN_THIRD_PARTY: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.run_third_party) || 'true' }}
+        run: bash ./.github/workflows/run_weekly_gcp_benchmarks.sh --fetch
+
+      - name: Clean up remote benchmark directory
+        if: always() && steps.start_vm.outcome != 'skipped'
+        run: bash ./.github/workflows/run_weekly_gcp_benchmarks.sh --cleanup
+
+      - name: Stop GCP benchmark VM
+        if: always() && steps.start_vm.outcome != 'skipped'
+        run: gcloud compute instances stop nullway-jmh --zone=us-central1-a
+
+      - name: Format weekly benchmark summary and trend metrics
+        if: always()
+        env:
+          RESULTS_DIR: weekly-results
+        run: |
+          mkdir -p "$RESULTS_DIR"
+          nullaway_commit=""
+          if [[ -f "$RESULTS_DIR/nullaway_commit.txt" ]]; then
+            nullaway_commit="$(tr -d '[:space:]' < "$RESULTS_DIR/nullaway_commit.txt")"
+          fi
+          fmt_status=0
+          python3 -B scripts/format_weekly_benchmarks.py \
+            --jmh-json "$RESULTS_DIR/jmh_results.json" \
+            --third-party-json "$RESULTS_DIR/third_party_overhead.json" \
+            --markdown-out "$RESULTS_DIR/summary.md" \
+            --trend-out "$RESULTS_DIR/trend_metrics.json" \
+            --nullaway-commit "$nullaway_commit" || fmt_status=$?
+          if [[ -f "$RESULTS_DIR/summary.md" ]]; then
+            cat "$RESULTS_DIR/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$fmt_status"
+
+      - name: Upload weekly benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: weekly-benchmarks-${{ github.run_id }}-${{ github.run_attempt }}
+          path: weekly-results/
+          retention-days: 90
+          if-no-files-found: warn
