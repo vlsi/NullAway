@@ -17,8 +17,11 @@
 
 package com.uber.nullaway.jmh;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.io.Writer;
 import java.net.URI;
@@ -298,15 +301,92 @@ public class NullawayJavac {
       boolean nullAwayEnabled,
       NullAwaySeverity severity)
       throws IOException {
+    return createFromSourceString(
+        className, source, annotatedPackages, Collections.emptyList(), nullAwayEnabled, severity);
+  }
+
+  /**
+   * Create a NullawayJavac object to compile a single source file given as a String with extra
+   * Error Prone arguments, configurable NullAway enablement, and severity.
+   *
+   * @param className name of the class to compile
+   * @param source source code of the class to compile
+   * @param annotatedPackages argument to pass for "-XepOpt:NullAway:AnnotatedPackages" option
+   * @param extraErrorProneArgs extra arguments to pass to Error Prone
+   * @param nullAwayEnabled whether to enable NullAway (when {@code false}, runs javac with Error
+   *     Prone loaded and NullAway explicitly disabled via {@code -Xep:NullAway:OFF})
+   * @param severity severity level to pass to {@code -Xep:NullAway:<severity>}
+   * @return configured {@code NullawayJavac} instance
+   * @throws IOException if setup fails
+   */
+  public static NullawayJavac createFromSourceString(
+      String className,
+      String source,
+      String annotatedPackages,
+      List<String> extraErrorProneArgs,
+      boolean nullAwayEnabled,
+      NullAwaySeverity severity)
+      throws IOException {
+    return createFromSourceString(
+        className,
+        source,
+        annotatedPackages,
+        extraErrorProneArgs,
+        nullAwayEnabled,
+        severity,
+        NOOP_DIAGNOSTIC_LISTENER);
+  }
+
+  /**
+   * Package-private overload of {@link #createFromSourceString(String, String, String, List,
+   * boolean, NullAwaySeverity)} that accepts a custom {@link DiagnosticListener} for verifying
+   * reported diagnostics in unit tests.
+   */
+  static NullawayJavac createFromSourceString(
+      String className,
+      String source,
+      String annotatedPackages,
+      List<String> extraErrorProneArgs,
+      boolean nullAwayEnabled,
+      NullAwaySeverity severity,
+      @Nullable DiagnosticListener<JavaFileObject> diagnosticListener)
+      throws IOException {
     return new NullawayJavac(
         Collections.singletonList(new JavaSourceFromString(className, source)),
         annotatedPackages,
         null,
-        Collections.emptyList(),
+        extraErrorProneArgs,
         "",
         nullAwayEnabled,
         severity,
-        NOOP_DIAGNOSTIC_LISTENER);
+        diagnosticListener);
+  }
+
+  /**
+   * Reads a classpath resource file as UTF-8 text.
+   *
+   * @param owner class whose {@link ClassLoader} loads the resource
+   * @param resourceName resource path relative to the classpath root
+   * @return full text of the resource
+   */
+  static String readResource(Class<?> owner, String resourceName) {
+    ClassLoader classLoader = owner.getClassLoader();
+    try (InputStream inputStream = classLoader.getResourceAsStream(resourceName)) {
+      if (inputStream == null) {
+        throw new IllegalStateException("Resource not found: " + resourceName);
+      }
+      StringBuilder result = new StringBuilder();
+      try (BufferedReader br =
+          new BufferedReader(new InputStreamReader(inputStream, StandardCharsets.UTF_8))) {
+        String line;
+        while ((line = br.readLine()) != null) {
+          result.append(line).append("\n");
+        }
+      }
+      return result.toString();
+    } catch (IOException e) { // diff-coverage: ignore -- resource I/O unreachable
+      throw new RuntimeException(e); // diff-coverage: ignore -- resource I/O unreachable
+    }
   }
 
   /**
@@ -328,7 +408,8 @@ public class NullawayJavac {
    * @param classpath classpath for the program to be compiled
    * @param extraErrorProneArgs additional arguments to pass to Error Prone
    * @param extraProcessorPath additional elements to concatenate to the processor path
-   * @param nullAwayEnabled whether to enable Error Prone + NullAway
+   * @param nullAwayEnabled whether to enable NullAway (when {@code false}, Error Prone stays loaded
+   *     with NullAway explicitly disabled via {@code -Xep:NullAway:OFF})
    * @param severity severity level for NullAway diagnostics
    * @param diagnosticListener listener to receive compiler diagnostics
    */
@@ -363,7 +444,9 @@ public class NullawayJavac {
     errorProneArgs.add("-XepDisableAllChecks");
     if (nullAwayEnabled) {
       errorProneArgs.add("-Xep:NullAway:" + severity.name());
-      errorProneArgs.add("-XepOpt:NullAway:AnnotatedPackages=" + annotatedPackages);
+      if (!annotatedPackages.isEmpty()) {
+        errorProneArgs.add("-XepOpt:NullAway:AnnotatedPackages=" + annotatedPackages);
+      }
       errorProneArgs.addAll(extraErrorProneArgs);
     } else {
       errorProneArgs.add("-Xep:NullAway:OFF");

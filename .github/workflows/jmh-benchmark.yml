@@ -26,13 +26,14 @@ on:
         required: true
         type: string
       profile:
-        description: 'JMH benchmark profile (pr or full)'
+        description: 'JMH benchmark profile (pr, full, or coldstart)'
         required: false
         default: 'pr'
         type: choice
         options:
           - pr
           - full
+          - coldstart
       expected_sha:
         description: 'Optional expected PR head SHA (40 hex chars) to verify before running fork PR code'
         required: false

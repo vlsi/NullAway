@@ -159,4 +159,9 @@ public class NullawayJavacTest {
       }
     }
   }
+
+  @Test(expected = IllegalStateException.class)
+  public void readResourceMissingThrows() {
+    NullawayJavac.readResource(NullawayJavac.class, "does-not-exist-resource.java");
+  }
 }

@@ -82,6 +82,9 @@ case "$JMH_PROFILE" in
   smoke)
     readonly ROUNDS=1
     ;;
+  coldstart)
+    readonly ROUNDS=10
+    ;;
   *)
     echo "Invalid JMH profile: $JMH_PROFILE" >&2
     exit 1
@@ -103,13 +106,18 @@ bash "$SCRIPT_DIR/gcloud_ssh.sh" \
   "export BENCHMARK_DIR='$REMOTE_DIR' PR_HEAD_SHA='$PR_HEAD_SHA' PR_BASE_SHA='$PR_BASE_SHA' REPO_NAME='$REPO_FULL_NAME' BASE_REPO_NAME='$BASE_REPO_NAME' JMH_PROFILE='$JMH_PROFILE' && bash '$REMOTE_DIR/run_pr_benchmarks.sh' --prepare && bash '$REMOTE_DIR/run_main_benchmarks.sh' --prepare"
 
 # Discover benchmark classes present in base and PR checkouts (using command substitution so SSH errors fail immediately)
+if [[ "$JMH_PROFILE" == "coldstart" ]]; then
+  find_bench_filter="-name 'ColdStartBenchmark.java'"
+else
+  find_bench_filter="-name '*Benchmark.java' ! -name 'ColdStartBenchmark.java'"
+fi
 base_bench_out=$(
   bash "$SCRIPT_DIR/gcloud_ssh.sh" \
-    "set -o pipefail; find '$REMOTE_DIR/main/nullaway/jmh/src/jmh/java' -name '*Benchmark.java' -exec basename {} .java \; | sort -u"
+    "set -o pipefail; find '$REMOTE_DIR/main/nullaway/jmh/src/jmh/java' $find_bench_filter -exec basename {} .java \; | sort -u"
 )
 pr_bench_out=$(
   bash "$SCRIPT_DIR/gcloud_ssh.sh" \
-    "set -o pipefail; find '$REMOTE_DIR/pr/nullaway/jmh/src/jmh/java' -name '*Benchmark.java' -exec basename {} .java \; | sort -u"
+    "set -o pipefail; find '$REMOTE_DIR/pr/nullaway/jmh/src/jmh/java' $find_bench_filter -exec basename {} .java \; | sort -u"
 )
 
 BASE_BENCHMARKS=()

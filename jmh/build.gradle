@@ -30,6 +30,9 @@ configurations {
 
     nullawayReleaseSources
     nullawayReleaseDeps
+
+    springCoreSources
+    springCoreDeps
 }
 dependencies {
 
@@ -54,10 +57,14 @@ dependencies {
     nullawayReleaseSources('com.uber.nullaway:nullaway:0.14.2:sources') {
         transitive = false
     }
+    springCoreSources('org.springframework:spring-core:7.1.0:sources') {
+        transitive = false
+    }
 
     caffeineDeps 'com.github.ben-manes.caffeine:caffeine:3.3.0'
     autodisposeDeps 'com.uber.autodispose2:autodispose:2.1.0'
     nullawayReleaseDeps 'com.uber.nullaway:nullaway:0.14.2'
+    springCoreDeps 'org.springframework:spring-core:7.1.0'
     // Add in the compile-only dependencies of NullAway
     // Use fixed versions here since we are compiling a particular version of NullAway
     nullawayReleaseDeps "com.google.errorprone:error_prone_core:2.50.0"
@@ -72,6 +79,7 @@ dependencies {
 def caffeineSourceDir = project.layout.buildDirectory.dir('caffeineSources')
 def autodisposeSourceDir = project.layout.buildDirectory.dir('autodisposeSources')
 def nullawayReleaseSourceDir = project.layout.buildDirectory.dir('nullawayReleaseSources')
+def springCoreSourceDir = project.layout.buildDirectory.dir('springCoreSources')
 
 tasks.register('extractCaffeineSources', Copy) {
     from zipTree(configurations.caffeineSources.singleFile)
@@ -88,9 +96,15 @@ tasks.register('extractNullawayReleaseSources', Copy) {
     into nullawayReleaseSourceDir
 }
 
+tasks.register('extractSpringCoreSources', Copy) {
+    from zipTree(configurations.springCoreSources.singleFile)
+    into springCoreSourceDir
+}
+
 compileJava.dependsOn(extractCaffeineSources)
 compileJava.dependsOn(extractAutodisposeSources)
 compileJava.dependsOn(extractNullawayReleaseSources)
+compileJava.dependsOn(extractSpringCoreSources)
 
 // always run jmh
 tasks.getByName('jmh').outputs.upToDateWhen { false }
@@ -106,6 +120,9 @@ def autodisposeClasspath = configurations.autodisposeDeps.filter({f ->
 def nullawayReleaseClasspath = configurations.nullawayReleaseDeps.filter({f ->
     !f.toString().contains("nullaway-0.14.2")
 }).asPath
+// Keep spring-core jar on the classpath so our curated source subset can resolve non-compiled
+// Spring Core helper classes from bytecode while compiling the selected sources directly.
+def springCoreClasspath = configurations.springCoreDeps.asPath
 
 def extraJVMArgs = [
     // needed exports for Error Prone to run
@@ -126,6 +143,8 @@ def extraJVMArgs = [
     "-Dnullaway.autodispose.classpath=$autodisposeClasspath",
     "-Dnullaway.nullawayRelease.sources=${nullawayReleaseSourceDir.get()}",
     "-Dnullaway.nullawayRelease.classpath=$nullawayReleaseClasspath",
+    "-Dnullaway.springCore.sources=${springCoreSourceDir.get()}",
+    "-Dnullaway.springCore.classpath=$springCoreClasspath",
 ]
 
 def jmhProfile = (project.findProperty('jmhProfile') ?: 'full').toString()
@@ -134,10 +153,13 @@ jmh {
     switch (jmhProfile) {
         case 'full':
             fork = 5
-            warmupIterations = 10
+            warmupIterations = 8
             iterations = 5
-            warmup = '10s'
-            timeOnIteration = '10s'
+            warmup = '6s'
+            timeOnIteration = '6s'
+            excludes = [
+                '.*\\.ColdStartBenchmark\\..*'
+            ]
             break
         case 'pr':
             fork = 3
@@ -145,6 +167,9 @@ jmh {
             iterations = 5
             warmup = '5s'
             timeOnIteration = '5s'
+            excludes = [
+                '.*\\.ColdStartBenchmark\\..*'
+            ]
             break
         case 'smoke':
             fork = 1
@@ -152,10 +177,21 @@ jmh {
             iterations = 2
             warmup = '1s'
             timeOnIteration = '1s'
+            excludes = [
+                '.*\\.ColdStartBenchmark\\..*'
+            ]
+            break
+        case 'coldstart':
+            fork = 10
+            warmupIterations = 0
+            iterations = 1
+            includes = [
+                '.*\\.ColdStartBenchmark\\..*'
+            ]
             break
         default:
             throw new GradleException(
-            "Unknown jmhProfile '${jmhProfile}'; expected one of: full, pr, smoke"
+            "Unknown jmhProfile '${jmhProfile}'; expected one of: full, pr, smoke, coldstart"
             )
     }
 
