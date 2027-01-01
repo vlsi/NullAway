@@ -18,24 +18,38 @@
 package com.uber.nullaway.jmh;
 
 import java.io.IOException;
+import java.util.concurrent.TimeUnit;
 import org.openjdk.jmh.annotations.Benchmark;
+import org.openjdk.jmh.annotations.BenchmarkMode;
+import org.openjdk.jmh.annotations.Mode;
+import org.openjdk.jmh.annotations.OutputTimeUnit;
+import org.openjdk.jmh.annotations.Param;
 import org.openjdk.jmh.annotations.Scope;
 import org.openjdk.jmh.annotations.Setup;
 import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.infra.Blackhole;
 
+@BenchmarkMode(Mode.AverageTime)
+@OutputTimeUnit(TimeUnit.MILLISECONDS)
 @State(Scope.Benchmark)
 public class DFlowMicroBenchmark {
+
+  @Param({"true"})
+  public boolean nullAwayEnabled;
 
   private DataFlowMicroBenchmarkCompiler compiler;
 
   @Setup
   public void setup() throws IOException {
-    compiler = new DataFlowMicroBenchmarkCompiler();
+    compiler = new DataFlowMicroBenchmarkCompiler(nullAwayEnabled);
   }
 
   @Benchmark
   public void compile(Blackhole bh) {
-    bh.consume(compiler.compile());
+    boolean success = compiler.compile();
+    if (!success) {
+      throw new IllegalStateException("DFlowMicroBenchmark compilation failed");
+    }
+    bh.consume(success);
   }
 }

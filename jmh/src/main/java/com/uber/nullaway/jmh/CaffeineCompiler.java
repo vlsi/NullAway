@@ -85,6 +85,10 @@ public class CaffeineCompiler extends AbstractBenchmarkCompiler {
     super();
   }
 
+  public CaffeineCompiler(boolean nullAwayEnabled) throws IOException {
+    super(nullAwayEnabled);
+  }
+
   @Override
   protected String getSourceDirectory() {
     return System.getProperty("nullaway.caffeine.sources");

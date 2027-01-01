@@ -26,6 +26,10 @@ public class NullawayReleaseCompiler extends AbstractBenchmarkCompiler {
     super();
   }
 
+  public NullawayReleaseCompiler(boolean nullAwayEnabled) throws IOException {
+    super(nullAwayEnabled);
+  }
+
   @Override
   protected String getSourceDirectory() {
     return System.getProperty("nullaway.nullawayRelease.sources");

@@ -28,7 +28,19 @@ public class DataFlowMicroBenchmarkCompiler {
   private final NullawayJavac nullawayJavac;
 
   public DataFlowMicroBenchmarkCompiler() throws IOException {
-    nullawayJavac = NullawayJavac.createFromSourceString("DFlowBench", SOURCE, "com.uber");
+    this(true);
+  }
+
+  /**
+   * Creates a DataFlow microbenchmark compiler with configurable NullAway enablement.
+   *
+   * @param nullAwayEnabled whether to enable NullAway during compilation (when {@code false}, runs
+   *     javac with Error Prone loaded and {@code -Xep:NullAway:OFF})
+   * @throws IOException if setup fails
+   */
+  public DataFlowMicroBenchmarkCompiler(boolean nullAwayEnabled) throws IOException {
+    nullawayJavac =
+        NullawayJavac.createFromSourceString("DFlowBench", SOURCE, "com.uber", nullAwayEnabled);
   }
 
   public boolean compile() {

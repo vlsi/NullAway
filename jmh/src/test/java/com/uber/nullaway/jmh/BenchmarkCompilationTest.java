@@ -22,26 +22,30 @@ import static org.junit.Assert.assertTrue;
 import java.io.IOException;
 import org.junit.Test;
 
-/** Tests that all our JMH benchmarks compile successfully */
+/** Tests that all our JMH benchmarks compile successfully with and without NullAway enabled. */
 public class BenchmarkCompilationTest {
 
   @Test
   public void testAutodispose() throws IOException {
     assertTrue(new AutodisposeCompiler().compile());
+    assertTrue(new AutodisposeCompiler(false).compile());
   }
 
   @Test
   public void testCaffeine() throws IOException {
     assertTrue(new CaffeineCompiler().compile());
+    assertTrue(new CaffeineCompiler(false).compile());
   }
 
   @Test
   public void testNullawayRelease() throws IOException {
     assertTrue(new NullawayReleaseCompiler().compile());
+    assertTrue(new NullawayReleaseCompiler(false).compile());
   }
 
   @Test
   public void testDFlowMicro() throws IOException {
     assertTrue(new DataFlowMicroBenchmarkCompiler().compile());
+    assertTrue(new DataFlowMicroBenchmarkCompiler(false).compile());
   }
 }

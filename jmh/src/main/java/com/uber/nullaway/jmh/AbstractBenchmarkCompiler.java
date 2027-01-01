@@ -31,13 +31,26 @@ public abstract class AbstractBenchmarkCompiler {
   private final NullawayJavac nullawayJavac;
 
   public AbstractBenchmarkCompiler() throws IOException {
+    this(true);
+  }
+
+  /**
+   * Creates a benchmark compiler with configurable NullAway enablement.
+   *
+   * @param nullAwayEnabled whether to enable NullAway during compilation (when {@code false}, runs
+   *     javac with Error Prone loaded and {@code -Xep:NullAway:OFF})
+   * @throws IOException if benchmark source files cannot be loaded
+   */
+  public AbstractBenchmarkCompiler(boolean nullAwayEnabled) throws IOException {
     nullawayJavac =
         NullawayJavac.create(
             getSourceFileNames(),
             getAnnotatedPackages(),
             getClasspath(),
             getExtraErrorProneArgs(),
-            getExtraProcessorPath());
+            getExtraProcessorPath(),
+            nullAwayEnabled,
+            getNullAwaySeverity());
   }
 
   public final boolean compile() {
@@ -73,5 +86,10 @@ public abstract class AbstractBenchmarkCompiler {
   /** Get a path of additional jars to be included in the processor path when compiling */
   protected String getExtraProcessorPath() {
     return "";
+  }
+
+  /** Get the severity level for NullAway diagnostics */
+  protected NullawayJavac.NullAwaySeverity getNullAwaySeverity() {
+    return NullawayJavac.NullAwaySeverity.ERROR;
   }
 }

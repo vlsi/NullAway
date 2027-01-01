@@ -17,79 +17,146 @@
 name: Run JMH Benchmarks for Pull Request
 
 on:
-  pull_request: # Trigger when a label is added.  Only contributors have permissions to add labels
+  pull_request: # Trigger when a label is added. Only contributors have permissions to add labels
     types: [labeled]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'Pull request number to benchmark'
+        required: true
+        type: string
+      profile:
+        description: 'JMH benchmark profile (pr or full)'
+        required: false
+        default: 'pr'
+        type: choice
+        options:
+          - pr
+          - full
+      expected_sha:
+        description: 'Optional expected PR head SHA (40 hex chars) to verify before running fork PR code'
+        required: false
+        default: ''
+        type: string
 
-# Only allow one instance of JMH benchmarking to be running at any given time
-concurrency: all
+permissions: {}
 
 jobs:
   benchmarking:
-    # Run this job when the 'run-benchmarks' label is added to a PR in apache/nullaway.
-    if: github.event.label.name == 'run-benchmarks' && github.repository == 'apache/nullaway'
-    runs-on: ubuntu-latest 
+    # Run when 'run-benchmarks' is added to an in-repo PR (fork PRs lack secrets on pull_request
+    # events and can be benchmarked safely by maintainers via workflow_dispatch with expected_sha).
+    if: >-
+      ((github.event_name == 'pull_request' &&
+        github.event.label.name == 'run-benchmarks' &&
+        github.event.pull_request.head.repo.full_name == github.repository) ||
+      github.event_name == 'workflow_dispatch') &&
+      github.repository == 'apache/nullaway'
+    # Serialize GCP VM usage on this job so unrelated labels never cancel a queued run and the VM
+    # is always cleanly stopped after each run.
+    concurrency:
+      group: gcp-jmh-vm
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
     permissions:
       contents: read
       pull-requests: write # Required to read PR details and publish the benchmark result.
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-    - name: Checkout repository 
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      with:
-        persist-credentials: false
+      - name: Test benchmark comparison script
+        run: python3 -B -m unittest discover -s scripts -p 'test_compare_jmh.py' -v
 
-    - name: Get pull request details
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        PR_NUMBER: ${{ github.event.number }}
-        REPO_NAME: ${{ github.repository }}
-      run: |
-        bash ./.github/workflows/get_repo_details.sh "$GH_TOKEN" "$PR_NUMBER" "$REPO_NAME"
+      - name: Get pull request details
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event_name == 'workflow_dispatch' && inputs.pr_number || github.event.pull_request.number }}
+          REPO_NAME: ${{ github.repository }}
+          EXPECTED_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.expected_sha || '' }}
+        run: |
+          bash ./.github/workflows/get_repo_details.sh "$GH_TOKEN" "$PR_NUMBER" "$REPO_NAME" "$EXPECTED_SHA"
 
-    - id: 'auth'
-      name: Authenticating 
-      uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
-      with:
-        credentials_json: '${{ secrets.GCP_SA_KEY_1 }}' 
+      - id: 'auth'
+        name: Authenticating
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          credentials_json: '${{ secrets.GCP_SA_KEY_1 }}'
 
-    - name: Set up Google Cloud SDK 
-      uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
-      
-    - name: Start VM
-      run: gcloud compute instances start nullway-jmh --zone=us-central1-a
-      
-    - name: Run benchmarks 
-      run: |
-        bash ./.github/workflows/run_gcp_benchmarks.sh
-        
-    - name: Cleanup
-      # Delete the run directory on the Google Cloud instance
-      if: always()
-      run: |
-        bash ./.github/workflows/run_gcp_benchmarks.sh --cleanup
+      - name: Set up Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
 
-    - name: Formatting Benchmark # Create a text file containing the benchmark results
-      run:  |
-        (echo 'Main Branch:'; echo '```' ; cat main_text.txt; echo '```'; echo 'With This PR:'; echo '```' ; cat pr_text.txt; echo '```') > benchmark.txt
-   
-    - name: Comment Benchmark
-      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-      if: always()
-      with:
-        script: |
-          const fs = require('fs');
-          const path = 'benchmark.txt';
-          const output = fs.readFileSync(path, 'utf8');
-          github.rest.issues.createComment({
-            issue_number: context.issue.number,
-            owner: context.repo.owner,
-            repo: context.repo.repo,
-            body: output
+      - id: start_vm
+        name: Start VM
+        run: gcloud compute instances start nullway-jmh --zone=us-central1-a
+
+      - id: run_benchmarks
+        name: Run benchmarks
+        timeout-minutes: 300
+        env:
+          BASE_REPO_NAME: ${{ github.repository }}
+          JMH_PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'pr' }}
+        run: |
+          bash ./.github/workflows/run_gcp_benchmarks.sh
+
+      - name: Cleanup
+        # Delete the run directory on the Google Cloud instance
+        if: always() && steps.start_vm.outcome != 'skipped'
+        run: |
+          bash ./.github/workflows/run_gcp_benchmarks.sh --cleanup
+
+      - name: Stop VM
+        if: always() && steps.start_vm.outcome != 'skipped'
+        run: gcloud compute instances stop nullway-jmh --zone=us-central1-a
+
+      - id: format_benchmarks
+        name: Format benchmark comparison
+        if: always() && steps.run_benchmarks.outcome == 'success'
+        env:
+          JMH_PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'pr' }}
+        run: |
+          RESOLVED_BASE_SHA="$(cat resolved_base_sha.txt)"
+          python3 ./scripts/compare_jmh.py \
+            --base base_results.json \
+            --pr pr_results.json \
+            --javac-baseline javac_baseline.json \
+            --base-sha "$RESOLVED_BASE_SHA" \
+            --pr-sha "$PR_HEAD_SHA" \
+            --profile "$JMH_PROFILE" \
+            --output benchmark.md
+
+      - name: Comment Benchmark
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        if: always()
+        env:
+          FALLBACK_PR_NUMBER: ${{ github.event_name == 'workflow_dispatch' && inputs.pr_number || github.event.pull_request.number }}
+          RUN_BENCHMARKS_OUTCOME: ${{ steps.run_benchmarks.outcome }}
+          FORMAT_BENCHMARKS_OUTCOME: ${{ steps.format_benchmarks.outcome }}
+        with:
+          script: |
+            const fs = require('fs');
+            const prNumber = Number(process.env.PR_NUMBER || process.env.FALLBACK_PR_NUMBER);
+            if (!Number.isInteger(prNumber) || prNumber <= 0) {
+              core.warning(`Skipping PR comment: invalid PR number '${process.env.PR_NUMBER || process.env.FALLBACK_PR_NUMBER}'`);
+              return;
+            }
+            const runUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
+            const reportPath = 'benchmark.md';
+            let body;
+            if (fs.existsSync(reportPath)) {
+              body = fs.readFileSync(reportPath, 'utf8');
+            } else {
+              body =
+                `## JMH Benchmark Results\n\n` +
+                `❌ Benchmark run failed (benchmarks: \`${process.env.RUN_BENCHMARKS_OUTCOME}\`, formatting: \`${process.env.FORMAT_BENCHMARKS_OUTCOME}\`).\n\n` +
+                `See the [workflow run](${runUrl}) for details.\n`;
+            }
+            await github.rest.issues.createComment({
+              issue_number: prNumber,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body,
             });
-
-    - name: Stop VM
-      if: always()
-      run: gcloud compute instances stop nullway-jmh --zone=us-central1-a
-
-      

@@ -23,6 +23,10 @@ public class AutodisposeCompiler extends AbstractBenchmarkCompiler {
     super();
   }
 
+  public AutodisposeCompiler(boolean nullAwayEnabled) throws IOException {
+    super(nullAwayEnabled);
+  }
+
   @Override
   protected String getSourceDirectory() {
     return System.getProperty("nullaway.autodispose.sources");

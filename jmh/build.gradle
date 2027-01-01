@@ -128,18 +128,93 @@ def extraJVMArgs = [
     "-Dnullaway.nullawayRelease.classpath=$nullawayReleaseClasspath",
 ]
 
-jmh {
-    // seems we need more iterations to fully warm up the JIT
-    warmupIterations = 10
+def jmhProfile = (project.findProperty('jmhProfile') ?: 'full').toString()
 
+jmh {
+    switch (jmhProfile) {
+        case 'full':
+            fork = 5
+            warmupIterations = 10
+            iterations = 5
+            warmup = '10s'
+            timeOnIteration = '10s'
+            break
+        case 'pr':
+            fork = 3
+            warmupIterations = 5
+            iterations = 5
+            warmup = '5s'
+            timeOnIteration = '5s'
+            break
+        case 'smoke':
+            fork = 1
+            warmupIterations = 1
+            iterations = 2
+            warmup = '1s'
+            timeOnIteration = '1s'
+            break
+        default:
+            throw new GradleException(
+            "Unknown jmhProfile '${jmhProfile}'; expected one of: full, pr, smoke"
+            )
+    }
+
+    if (project.hasProperty('jmhForks')) {
+        def parsedForks = project.property('jmhForks').toString().toInteger()
+        if (parsedForks <= 0) {
+            throw new GradleException(
+            "Invalid jmhForks '${parsedForks}'; expected a positive integer"
+            )
+        }
+        fork = parsedForks
+    }
+
+    failOnError = true
+    profilers = ['gc']
+    resultFormat = 'JSON'
+    humanOutputFile = project.layout.buildDirectory.file('results/jmh/results.txt')
+    if (project.hasProperty('jmhResultsFile')) {
+        resultsFile = project.file(project.property('jmhResultsFile').toString())
+    } else {
+        resultsFile = project.layout.buildDirectory.file('results/jmh/results.json')
+    }
+
+    if (project.hasProperty('jmhIncludes')) {
+        def includePatterns = project.property('jmhIncludes').toString()
+                .split(',')
+                .collect { it.trim() }
+                .findAll { !it.isEmpty() }
+        if (!includePatterns.isEmpty()) {
+            includes = includePatterns
+        }
+    }
+
+    if (project.hasProperty('jmhParams')) {
+        project.property('jmhParams').toString().split(';').each { entry ->
+            def trimmed = entry.trim()
+            if (!trimmed.isEmpty()) {
+                def eqIdx = trimmed.indexOf('=')
+                if (eqIdx <= 0) {
+                    throw new GradleException(
+                    "Invalid jmhParams entry '${trimmed}'; expected key=val1,val2"
+                    )
+                }
+                def key = trimmed.substring(0, eqIdx).trim()
+                def values = trimmed.substring(eqIdx + 1)
+                        .split(',')
+                        .collect { it.trim() }
+                        .findAll { !it.isEmpty() }
+                if (values.isEmpty()) {
+                    throw new GradleException(
+                    "Invalid jmhParams entry '${trimmed}'; expected at least one value"
+                    )
+                }
+                benchmarkParameters.put(key, project.objects.listProperty(String).value(values))
+            }
+        }
+    }
 
     jvmArgsAppend = extraJVMArgs
-
-    // commented-out examples of how to tweak other jmh parameters; they show the default values
-    // for more examples see https://github.com/melix/jmh-gradle-plugin/blob/master/README.adoc#configuration-options
-    // iterations = 5
-    // fork = 5
-    // includes = ['DFlowMicro']
 }
 
 tasks.withType(Test).configureEach { test ->

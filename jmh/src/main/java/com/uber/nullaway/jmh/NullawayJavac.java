@@ -19,16 +19,20 @@ package com.uber.nullaway.jmh;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.io.Writer;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import javax.tools.DiagnosticListener;
+import javax.tools.FileObject;
+import javax.tools.ForwardingJavaFileManager;
 import javax.tools.JavaCompiler;
+import javax.tools.JavaFileManager;
 import javax.tools.JavaFileObject;
 import javax.tools.SimpleJavaFileObject;
 import javax.tools.StandardJavaFileManager;
@@ -36,17 +40,29 @@ import javax.tools.ToolProvider;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Code to run Javac with NullAway enabled, designed to aid benchmarking. Construction of {@code
- * NullawayJavac} objects performs one-time operations whose cost we do not care to benchmark, so
- * that {@link #compile()} can be run repeatedly to measure performance in the steady state.
+ * Code to run Javac (optionally with NullAway enabled), designed to aid benchmarking. Construction
+ * of {@code NullawayJavac} objects performs one-time operations whose cost we do not care to
+ * benchmark, so that {@link #compile()} can be run repeatedly to measure performance in the steady
+ * state.
  */
 public class NullawayJavac {
+
+  /** Severity level configured for the NullAway Error Prone checker. */
+  public enum NullAwaySeverity {
+    ERROR,
+    WARN
+  }
+
+  private static final DiagnosticListener<JavaFileObject> NOOP_DIAGNOSTIC_LISTENER =
+      diagnostic -> {
+        // do nothing
+      };
 
   // state required to run javac via the standard APIs
   private final List<JavaFileObject> compilationUnits;
   private final JavaCompiler compiler;
   private final @Nullable DiagnosticListener<JavaFileObject> diagnosticListener;
-  private final StandardJavaFileManager fileManager;
+  private final JavaFileManager fileManager;
   private final List<String> options;
 
   /**
@@ -54,9 +70,47 @@ public class NullawayJavac {
    * Running {@link #compile()} on the resulting object will return {@code false}, as the sample
    * input source has NullAway errors.
    *
-   * @throws IOException if output temporary directory cannot be created
+   * @return configured {@code NullawayJavac} instance
+   * @throws IOException if setup fails
    */
   public static NullawayJavac createSimpleTest() throws IOException {
+    return createSimpleTest(true, NullAwaySeverity.ERROR);
+  }
+
+  /**
+   * Sets up compilation for a simple single source file with configurable NullAway enablement.
+   *
+   * @param nullAwayEnabled whether to enable NullAway during compilation
+   * @return configured {@code NullawayJavac} instance
+   * @throws IOException if setup fails
+   */
+  public static NullawayJavac createSimpleTest(boolean nullAwayEnabled) throws IOException {
+    return createSimpleTest(nullAwayEnabled, NullAwaySeverity.ERROR);
+  }
+
+  /**
+   * Sets up compilation for a simple single source file with configurable NullAway enablement and
+   * severity.
+   *
+   * @param nullAwayEnabled whether to enable NullAway during compilation
+   * @param severity severity level to pass to {@code -Xep:NullAway:<severity>}
+   * @return configured {@code NullawayJavac} instance
+   * @throws IOException if setup fails
+   */
+  public static NullawayJavac createSimpleTest(boolean nullAwayEnabled, NullAwaySeverity severity)
+      throws IOException {
+    return createSimpleTest(nullAwayEnabled, severity, NOOP_DIAGNOSTIC_LISTENER);
+  }
+
+  /**
+   * Package-private overload of {@link #createSimpleTest(boolean, NullAwaySeverity)} that accepts a
+   * custom {@link DiagnosticListener} for verifying reported diagnostics in unit tests.
+   */
+  static NullawayJavac createSimpleTest(
+      boolean nullAwayEnabled,
+      NullAwaySeverity severity,
+      @Nullable DiagnosticListener<JavaFileObject> diagnosticListener)
+      throws IOException {
     String testClass =
         "package com.uber;\n"
             + "import java.util.*;\n"
@@ -75,18 +129,23 @@ public class NullawayJavac {
         "com.uber",
         null,
         Collections.emptyList(),
-        "");
+        "",
+        nullAwayEnabled,
+        severity,
+        diagnosticListener);
   }
 
   /**
-   * Creates a NullawayJavac object to compile a set of source files.
+   * Creates a NullawayJavac object to compile a set of source files with NullAway enabled at {@link
+   * NullAwaySeverity#ERROR}.
    *
    * @param sourceFileNames absolute paths to the source files to be compiled
    * @param annotatedPackages argument to pass for "-XepOpt:NullAway:AnnotatedPackages" option
    * @param classpath classpath for the benchmark
    * @param extraErrorProneArgs extra arguments to pass to Error Prone
    * @param extraProcessorPath additional elements to concatenate to the processor path
-   * @throws IOException if a temporary output directory cannot be created
+   * @return configured {@code NullawayJavac} instance
+   * @throws IOException if any source file cannot be read
    */
   public static NullawayJavac create(
       List<String> sourceFileNames,
@@ -94,6 +153,72 @@ public class NullawayJavac {
       String classpath,
       List<String> extraErrorProneArgs,
       String extraProcessorPath)
+      throws IOException {
+    return create(
+        sourceFileNames,
+        annotatedPackages,
+        classpath,
+        extraErrorProneArgs,
+        extraProcessorPath,
+        true,
+        NullAwaySeverity.ERROR);
+  }
+
+  /**
+   * Creates a NullawayJavac object to compile a set of source files with configurable NullAway
+   * enablement.
+   *
+   * @param sourceFileNames absolute paths to the source files to be compiled
+   * @param annotatedPackages argument to pass for "-XepOpt:NullAway:AnnotatedPackages" option
+   * @param classpath classpath for the benchmark
+   * @param extraErrorProneArgs extra arguments to pass to Error Prone
+   * @param extraProcessorPath additional elements to concatenate to the processor path
+   * @param nullAwayEnabled whether to enable NullAway (when {@code false}, runs javac with Error
+   *     Prone loaded and NullAway explicitly disabled via {@code -Xep:NullAway:OFF})
+   * @return configured {@code NullawayJavac} instance
+   * @throws IOException if any source file cannot be read
+   */
+  public static NullawayJavac create(
+      List<String> sourceFileNames,
+      String annotatedPackages,
+      String classpath,
+      List<String> extraErrorProneArgs,
+      String extraProcessorPath,
+      boolean nullAwayEnabled)
+      throws IOException {
+    return create(
+        sourceFileNames,
+        annotatedPackages,
+        classpath,
+        extraErrorProneArgs,
+        extraProcessorPath,
+        nullAwayEnabled,
+        NullAwaySeverity.ERROR);
+  }
+
+  /**
+   * Creates a NullawayJavac object to compile a set of source files with configurable NullAway
+   * enablement and severity.
+   *
+   * @param sourceFileNames absolute paths to the source files to be compiled
+   * @param annotatedPackages argument to pass for "-XepOpt:NullAway:AnnotatedPackages" option
+   * @param classpath classpath for the benchmark
+   * @param extraErrorProneArgs extra arguments to pass to Error Prone
+   * @param extraProcessorPath additional elements to concatenate to the processor path
+   * @param nullAwayEnabled whether to enable NullAway (when {@code false}, runs javac with Error
+   *     Prone loaded and NullAway explicitly disabled via {@code -Xep:NullAway:OFF})
+   * @param severity severity level to pass to {@code -Xep:NullAway:<severity>}
+   * @return configured {@code NullawayJavac} instance
+   * @throws IOException if any source file cannot be read
+   */
+  public static NullawayJavac create(
+      List<String> sourceFileNames,
+      String annotatedPackages,
+      String classpath,
+      List<String> extraErrorProneArgs,
+      String extraProcessorPath,
+      boolean nullAwayEnabled,
+      NullAwaySeverity severity)
       throws IOException {
     List<JavaFileObject> compilationUnits = new ArrayList<>();
     for (String sourceFileName : sourceFileNames) {
@@ -107,7 +232,14 @@ public class NullawayJavac {
     }
 
     return new NullawayJavac(
-        compilationUnits, annotatedPackages, classpath, extraErrorProneArgs, extraProcessorPath);
+        compilationUnits,
+        annotatedPackages,
+        classpath,
+        extraErrorProneArgs,
+        extraProcessorPath,
+        nullAwayEnabled,
+        severity,
+        NOOP_DIAGNOSTIC_LISTENER);
   }
 
   /**
@@ -118,20 +250,67 @@ public class NullawayJavac {
    * @param className name of the class to compile
    * @param source source code of the class to compile
    * @param annotatedPackages argument to pass for "-XepOpt:NullAway:AnnotatedPackages" option
-   * @throws IOException if a temporary output directory cannot be created
+   * @return configured {@code NullawayJavac} instance
+   * @throws IOException if setup fails
    */
   public static NullawayJavac createFromSourceString(
       String className, String source, String annotatedPackages) throws IOException {
+    return createFromSourceString(
+        className, source, annotatedPackages, true, NullAwaySeverity.ERROR);
+  }
+
+  /**
+   * Create a NullawayJavac object to compile a single source file given as a String with
+   * configurable NullAway enablement.
+   *
+   * @param className name of the class to compile
+   * @param source source code of the class to compile
+   * @param annotatedPackages argument to pass for "-XepOpt:NullAway:AnnotatedPackages" option
+   * @param nullAwayEnabled whether to enable NullAway (when {@code false}, runs javac with Error
+   *     Prone loaded and NullAway explicitly disabled via {@code -Xep:NullAway:OFF})
+   * @return configured {@code NullawayJavac} instance
+   * @throws IOException if setup fails
+   */
+  public static NullawayJavac createFromSourceString(
+      String className, String source, String annotatedPackages, boolean nullAwayEnabled)
+      throws IOException {
+    return createFromSourceString(
+        className, source, annotatedPackages, nullAwayEnabled, NullAwaySeverity.ERROR);
+  }
+
+  /**
+   * Create a NullawayJavac object to compile a single source file given as a String with
+   * configurable NullAway enablement and severity.
+   *
+   * @param className name of the class to compile
+   * @param source source code of the class to compile
+   * @param annotatedPackages argument to pass for "-XepOpt:NullAway:AnnotatedPackages" option
+   * @param nullAwayEnabled whether to enable NullAway (when {@code false}, runs javac with Error
+   *     Prone loaded and NullAway explicitly disabled via {@code -Xep:NullAway:OFF})
+   * @param severity severity level to pass to {@code -Xep:NullAway:<severity>}
+   * @return configured {@code NullawayJavac} instance
+   * @throws IOException if setup fails
+   */
+  public static NullawayJavac createFromSourceString(
+      String className,
+      String source,
+      String annotatedPackages,
+      boolean nullAwayEnabled,
+      NullAwaySeverity severity)
+      throws IOException {
     return new NullawayJavac(
         Collections.singletonList(new JavaSourceFromString(className, source)),
         annotatedPackages,
         null,
         Collections.emptyList(),
-        "");
+        "",
+        nullAwayEnabled,
+        severity,
+        NOOP_DIAGNOSTIC_LISTENER);
   }
 
   /**
-   * Configures compilation with javac and NullAway.
+   * Configures compilation with javac and optionally NullAway.
    *
    * <p>To pass NullAway in the {@code -processorpath} argument to the spawned javac and ensure it
    * gets JIT-compiled during benchmarking, we make this project depend on NullAway and Error Prone
@@ -140,56 +319,61 @@ public class NullawayJavac {
    * instance as well. Note that this could lead to problems for benchmarks that depend on a
    * conflicting version of a library that NullAway depends on.
    *
+   * <p>Compiled output is discarded in memory via {@link DiscardingClassOutputFileManager}, and
+   * javac is configured to stop after {@code FLOW} (after Error Prone / NullAway analysis runs),
+   * avoiding disk I/O and bytecode generation overhead during benchmarks.
+   *
    * @param compilationUnits input sources to be compiled
    * @param annotatedPackages argument to pass for "-XepOpt:NullAway:AnnotatedPackages" option
    * @param classpath classpath for the program to be compiled
    * @param extraErrorProneArgs additional arguments to pass to Error Prone
    * @param extraProcessorPath additional elements to concatenate to the processor path
-   * @throws IOException if a temporary output directory cannot be created
+   * @param nullAwayEnabled whether to enable Error Prone + NullAway
+   * @param severity severity level for NullAway diagnostics
+   * @param diagnosticListener listener to receive compiler diagnostics
    */
   private NullawayJavac(
       List<JavaFileObject> compilationUnits,
       String annotatedPackages,
       @Nullable String classpath,
       List<String> extraErrorProneArgs,
-      String extraProcessorPath)
-      throws IOException {
+      String extraProcessorPath,
+      boolean nullAwayEnabled,
+      NullAwaySeverity severity,
+      @Nullable DiagnosticListener<JavaFileObject> diagnosticListener) {
     this.compilationUnits = compilationUnits;
     this.compiler = ToolProvider.getSystemJavaCompiler();
-    this.diagnosticListener =
-        diagnostic -> {
-          // do nothing
-        };
-    // uncomment this if you want to see compile errors get printed out
-    // this.diagnosticListener = null;
-    this.fileManager = compiler.getStandardFileManager(diagnosticListener, null, null);
-    Path outputDir = Files.createTempDirectory("classes");
-    outputDir.toFile().deleteOnExit();
+    this.diagnosticListener = diagnosticListener;
+    StandardJavaFileManager standardFileManager =
+        compiler.getStandardFileManager(diagnosticListener, null, null);
+    this.fileManager = new DiscardingClassOutputFileManager(standardFileManager);
     this.options = new ArrayList<>();
     if (classpath != null) {
       options.addAll(List.of("-classpath", classpath));
     }
     String processorPath =
-        System.getProperty("java.class.path") + File.pathSeparator + extraProcessorPath;
-    // Error Prone arguments must be passed space separated with -Xplugin:ErrorProne
-    String allErrorProneArgs =
-        String.join(
-            " ",
-            List.of(
-                "-Xplugin:ErrorProne",
-                "-XepDisableAllChecks",
-                "-Xep:NullAway:ERROR",
-                "-XepOpt:NullAway:AnnotatedPackages=" + annotatedPackages,
-                String.join(" ", extraErrorProneArgs)));
+        extraProcessorPath.isEmpty()
+            ? System.getProperty("java.class.path")
+            : System.getProperty("java.class.path") + File.pathSeparator + extraProcessorPath;
+    // Always load Error Prone so nullAwayEnabled=false measures javac + Error Prone
+    // (NullAway OFF) and T_total - T_baseline isolates NullAway-only overhead.
+    // Error Prone arguments must be passed space separated with -Xplugin:ErrorProne.
+    List<String> errorProneArgs = new ArrayList<>();
+    errorProneArgs.add("-Xplugin:ErrorProne");
+    errorProneArgs.add("-XepDisableAllChecks");
+    if (nullAwayEnabled) {
+      errorProneArgs.add("-Xep:NullAway:" + severity.name());
+      errorProneArgs.add("-XepOpt:NullAway:AnnotatedPackages=" + annotatedPackages);
+      errorProneArgs.addAll(extraErrorProneArgs);
+    } else {
+      errorProneArgs.add("-Xep:NullAway:OFF");
+    }
+    options.addAll(List.of("-processorpath", processorPath, String.join(" ", errorProneArgs)));
     options.addAll(
         List.of(
-            "-processorpath",
-            processorPath,
-            "-d",
-            outputDir.toAbsolutePath().toString(),
             "-XDcompilePolicy=simple",
             "--should-stop=ifError=FLOW",
-            allErrorProneArgs));
+            "--should-stop=ifNoError=FLOW"));
     // add these options since we have at least one benchmark that only compiles with access to
     // javac-internal APIs
     options.addAll(
@@ -223,6 +407,49 @@ public class NullawayJavac {
   private static String readFile(String path) throws IOException {
     byte[] encoded = Files.readAllBytes(Paths.get(path));
     return new String(encoded, StandardCharsets.UTF_8);
+  }
+
+  /**
+   * {@link ForwardingJavaFileManager} that discards all emitted compiler output in memory so
+   * benchmark iterations do not perform disk {@code .class} file I/O.
+   */
+  static final class DiscardingClassOutputFileManager
+      extends ForwardingJavaFileManager<StandardJavaFileManager> {
+
+    DiscardingClassOutputFileManager(StandardJavaFileManager fileManager) {
+      super(fileManager);
+    }
+
+    @Override
+    public JavaFileObject getJavaFileForOutput(
+        Location location, String className, JavaFileObject.Kind kind, FileObject sibling) {
+      return new DiscardingJavaFileObject(className, kind);
+    }
+
+    @Override
+    public FileObject getFileForOutput(
+        Location location, String packageName, String relativeName, FileObject sibling) {
+      String name = packageName.isEmpty() ? relativeName : packageName + "/" + relativeName;
+      return new DiscardingJavaFileObject(name, JavaFileObject.Kind.OTHER);
+    }
+  }
+
+  /** In-memory output {@link JavaFileObject} that discards all written bytes and characters. */
+  private static final class DiscardingJavaFileObject extends SimpleJavaFileObject {
+
+    DiscardingJavaFileObject(String name, Kind kind) {
+      super(URI.create("mem:///" + name.replace('.', '/') + kind.extension), kind);
+    }
+
+    @Override
+    public OutputStream openOutputStream() {
+      return OutputStream.nullOutputStream();
+    }
+
+    @Override
+    public Writer openWriter() {
+      return Writer.nullWriter();
+    }
   }
 
   /**
